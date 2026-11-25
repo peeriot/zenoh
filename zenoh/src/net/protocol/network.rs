@@ -1029,11 +1029,16 @@ impl Network {
         self.graph[self.idx].links.retain(|dest, _| dest != zid);
 
         if self.full_linkstate || self.gossip_multihop {
-            if let Some((edge, _)) = self
-                .get_idx(zid)
-                .and_then(|idx| self.graph.find_edge_undirected(self.idx, idx))
-            {
-                self.graph.remove_edge(edge);
+            if let Some(idx) = self.get_idx(zid) {
+                // The trees are computed later, and a link to the same node can come back
+                // before that. Forget the node as a child now, so that computation finds it
+                // a new child and the declarations are sent to it again.
+                for tree in &mut self.trees {
+                    tree.children.retain(|child| *child != idx);
+                }
+                if let Some((edge, _)) = self.graph.find_edge_undirected(self.idx, idx) {
+                    self.graph.remove_edge(edge);
+                }
             }
             let removed = self.remove_detached_nodes();
 
@@ -1541,6 +1546,74 @@ mod tests {
                 .count(),
             1,
             "node a2 in a0's graph should have `whatami.is_router()`"
+        );
+    }
+
+    /// Verifies that a router whose link drops and comes back before the trees are computed
+    /// again is still reported as a new child, so its neighbour re-sends its declarations.
+    #[test]
+    fn test_relinked_router_is_a_new_child() {
+        use zenoh_transport::unicast::test_helpers::mock_transport_unicast;
+
+        let r0_zid = "a0".parse::<ZenohIdProto>().unwrap();
+        let r1_zid = "a1".parse::<ZenohIdProto>().unwrap();
+
+        let mut net = Network::new(
+            "[Test]".to_string(),
+            r0_zid,
+            minimal_runtime(WhatAmI::Router),
+            /* full_linkstate */ true,
+            /* gossip */ false,
+            /* gossip_multihop */ false,
+            WhatAmIMatcher::empty(),
+            AutoConnect::disabled(),
+            HashMap::new(),
+            Bound::default(),
+        );
+
+        let link = |net: &mut Network, sn| {
+            let (transport, transport_guard) =
+                mock_transport_unicast(r1_zid, WhatAmI::Router, Arc::new(|_| {}));
+            mem::forget(transport_guard);
+            net.add_link(transport);
+            net.link_states(
+                vec![
+                    LinkState {
+                        psid: 0,
+                        sn,
+                        zid: Some(r1_zid),
+                        whatami: Some(WhatAmI::Router),
+                        locators: None,
+                        links: vec![1],
+                        link_weights: None,
+                        is_gateway: false,
+                    },
+                    LinkState {
+                        psid: 1,
+                        sn: 0,
+                        zid: Some(r0_zid),
+                        whatami: Some(WhatAmI::Router),
+                        locators: None,
+                        links: vec![],
+                        link_weights: None,
+                        is_gateway: false,
+                    },
+                ],
+                r1_zid,
+            );
+        };
+
+        link(&mut net, 1);
+        net.compute_trees();
+
+        net.remove_link(&r1_zid);
+        link(&mut net, 2);
+        let new_children = net.compute_trees();
+
+        let r1_idx = net.get_idx(&r1_zid).unwrap();
+        assert!(
+            new_children[net.idx.index()].contains(&r1_idx),
+            "a1 should be a new child of a0's own tree after relinking"
         );
     }
 }
