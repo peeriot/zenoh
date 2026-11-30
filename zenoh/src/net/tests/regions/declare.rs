@@ -469,3 +469,53 @@ fn test_router_disconnect_undeclares_token() {
 
     assert_eq!(r2s.recorder().undeclared_tokens().len(), 1);
 }
+
+/// A router whose own queryable outlives another router's on the same key expression still sends
+/// it to a router that links up later.
+#[test]
+fn test_own_queryable_reaches_a_later_router_after_a_remote_one_left() {
+    const KEY_EXPR: &str = "k";
+
+    try_init_tracing_subscriber();
+
+    let router = || {
+        HarnessBuilder::new()
+            .mode(WhatAmI::Router)
+            .subregions([Region::Local])
+            .build()
+    };
+    let (r1, r2, r3) = (router(), router(), router());
+    let (r1s, r2s, r3s) = (r1.new_session(), r2.new_session(), r3.new_session());
+
+    let mut r1_r2 = Connection {
+        a: &r1,
+        b: &r2,
+        a2b: FaceDef::default().mode(WhatAmI::Router),
+        b2a: FaceDef::default().mode(WhatAmI::Router),
+    }
+    .establish();
+    r1_r2.bi_fwd();
+
+    r1s.declare_queryable(None, 1, KEY_EXPR, QueryableInfoType::DEFAULT);
+    r2s.declare_queryable(None, 1, KEY_EXPR, QueryableInfoType::DEFAULT);
+    r1_r2.bi_fwd();
+    r2s.undeclare_queryable(1);
+    r1_r2.bi_fwd();
+
+    r3s.interest(
+        1,
+        InterestMode::Future,
+        InterestOptions::QUERYABLES,
+        KEY_EXPR,
+    );
+    let mut r1_r3 = Connection {
+        a: &r1,
+        b: &r3,
+        a2b: FaceDef::default().mode(WhatAmI::Router),
+        b2a: FaceDef::default().mode(WhatAmI::Router),
+    }
+    .establish();
+    EstablishedConnection::bi_fwd_many_unbounded([&mut r1_r2, &mut r1_r3]);
+
+    assert_eq!(r3s.recorder().queryables().len(), 1);
+}

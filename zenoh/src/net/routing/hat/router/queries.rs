@@ -443,7 +443,9 @@ impl HatQueriesTrait for Hat {
 
         let new_info = self.remote_queryables_of(ctx.tables, &res);
 
-        if new_info.is_none() {
+        // Not `new_info`, which leaves out this router's own queryable: that one is still in the
+        // map and `queries_tree_change` still has to send it to new children.
+        if self.res_hat(&res).router_qabls.is_empty() {
             self.router_qabls.retain(|r| !Arc::ptr_eq(r, &res));
         }
 
