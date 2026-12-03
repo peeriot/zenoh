@@ -5,12 +5,13 @@ use rustls::{
         danger::{ServerCertVerified, ServerCertVerifier},
         verify_server_cert_signed_by_trust_anchor,
     },
-    crypto::{verify_tls12_signature, verify_tls13_signature},
+    crypto::{
+        verify_tls12_signature, verify_tls13_signature, CryptoProvider, WebPkiSupportedAlgorithms,
+    },
     pki_types::{CertificateDer, ServerName, UnixTime},
     server::ParsedCertificate,
     RootCertStore,
 };
-use webpki::ALL_VERIFICATION_ALGS;
 
 pub mod config {
     pub const TLS_ROOT_CA_CERTIFICATE_FILE: &str = "root_ca_certificate_file";
@@ -65,7 +66,7 @@ impl ServerCertVerifier for WebPkiVerifierAnyServerName {
             &self.roots,
             intermediates,
             now,
-            ALL_VERIFICATION_ALGS,
+            self.algorithms.all,
         )?;
         Ok(ServerCertVerified::assertion())
     }
@@ -76,12 +77,7 @@ impl ServerCertVerifier for WebPkiVerifierAnyServerName {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        verify_tls12_signature(message, cert, dss, &self.algorithms)
     }
 
     fn verify_tls13_signature(
@@ -90,18 +86,11 @@ impl ServerCertVerifier for WebPkiVerifierAnyServerName {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.algorithms.supported_schemes()
     }
 }
 
@@ -110,6 +99,9 @@ impl ServerCertVerifier for WebPkiVerifierAnyServerName {
 #[derive(Debug)]
 pub struct WebPkiVerifierAnyServerName {
     roots: RootCertStore,
+    /// The process-default provider's signature verification algorithms, for
+    /// both the chain and the handshake signature.
+    algorithms: WebPkiSupportedAlgorithms,
 }
 
 #[allow(unreachable_pub)]
@@ -117,8 +109,18 @@ impl WebPkiVerifierAnyServerName {
     /// Constructs a new `WebPkiVerifierAnyServerName`.
     ///
     /// `roots` is the set of trust anchors to trust for issuing server certs.
+    /// The signature verification algorithms, for the chain and the handshake
+    /// signature, are the process-default `CryptoProvider`'s, read here once.
+    ///
+    /// # Panics
+    ///
+    /// If no process-default `CryptoProvider` is installed. Every caller
+    /// installs one before it builds its client config.
     pub fn new(roots: RootCertStore) -> Self {
-        Self { roots }
+        let algorithms = CryptoProvider::get_default()
+            .expect("a process-default rustls CryptoProvider is installed")
+            .signature_verification_algorithms;
+        Self { roots, algorithms }
     }
 }
 
