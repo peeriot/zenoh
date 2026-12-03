@@ -81,7 +81,7 @@ zenoh-util = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true, features = ["aws_lc_rs"] }
-rustls = { workspace = true, features = ["aws_lc_rs"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
 rustls-webpki = { workspace = true, features = ["aws-lc-rs"] }
 
 [[test]]
