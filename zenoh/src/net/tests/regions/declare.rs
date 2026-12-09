@@ -19,12 +19,13 @@ use zenoh_protocol::{
     network::{
         declare::queryable::ext::QueryableInfoType,
         interest::{InterestMode, InterestOptions},
-        Mapping,
+        Declare, DeclareBody, Mapping,
     },
 };
 
 use super::{
     try_init_tracing_subscriber, Connection, EstablishedConnection, FaceDef, HarnessBuilder,
+    Message,
 };
 
 /// Tests that the gateway doesn't propagate tokens to the source router region.
@@ -518,4 +519,67 @@ fn test_own_queryable_reaches_a_later_router_after_a_remote_one_left() {
     EstablishedConnection::bi_fwd_many_unbounded([&mut r1_r2, &mut r1_r3]);
 
     assert_eq!(r3s.recorder().queryables().len(), 1);
+}
+
+/// A token that a router relays for a router it no longer knows is dropped: nothing would ever
+/// undeclare it, since that router can't leave the network a second time.
+#[test]
+fn test_token_relayed_for_a_router_that_left_is_dropped() {
+    const KEY_EXPR: &str = "k";
+
+    try_init_tracing_subscriber();
+
+    let router = || {
+        HarnessBuilder::new()
+            .mode(WhatAmI::Router)
+            .subregions([Region::Local])
+            .build()
+    };
+    let (r1, r2, r3) = (router(), router(), router());
+    let (r1s, r3s) = (r1.new_session(), r3.new_session());
+
+    let connect = |a, b| {
+        Connection {
+            a,
+            b,
+            a2b: FaceDef::default().mode(WhatAmI::Router),
+            b2a: FaceDef::default().mode(WhatAmI::Router),
+        }
+        .establish()
+    };
+    let mut r1_r2 = connect(&r1, &r2);
+    let mut r2_r3 = connect(&r2, &r3);
+    EstablishedConnection::bi_fwd_many_unbounded([&mut r1_r2, &mut r2_r3]);
+
+    r3s.interest(1, InterestMode::Future, InterestOptions::TOKENS, KEY_EXPR);
+    r1s.declare_token(None, 1, KEY_EXPR);
+    EstablishedConnection::bi_fwd_many_unbounded([&mut r1_r2, &mut r2_r3]);
+    assert_eq!(r3s.recorder().tokens().len(), 1);
+    let relayed = r2_r3
+        .a2b
+        .recorder()
+        .with_messages(|msgs| {
+            msgs.iter()
+                .find(|msg| {
+                    matches!(
+                        msg,
+                        Message::Declare(Declare {
+                            body: DeclareBody::DeclareToken(_),
+                            ..
+                        })
+                    )
+                })
+                .cloned()
+        })
+        .expect("r2 relays r1's token to r3");
+
+    r1_r2.disconnect();
+    EstablishedConnection::bi_fwd_many_unbounded([&mut r1_r2, &mut r2_r3]);
+    assert_eq!(r3s.recorder().undeclared_tokens().len(), 1);
+    r3s.recorder().clear();
+
+    // r2 relayed the token once more before it learned that r1 left
+    EstablishedConnection::inject(&r2_r3.b2a, &relayed);
+
+    assert!(r3s.recorder().tokens().is_empty());
 }

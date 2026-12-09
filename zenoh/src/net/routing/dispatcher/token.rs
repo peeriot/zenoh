@@ -90,6 +90,11 @@ impl Face {
                 Some(RouteCurrentDeclareResult::NoBreadcrumb) | None => {
                     tables.hats[region].register_token(ctx, id, res.clone(), node_id);
 
+                    // the hat may refuse the token, e.g. one of a router that already left
+                    if !tables.hats[region].remote_tokens_of(&tables.data, &res) {
+                        return;
+                    }
+
                     for dst in tables.hats.regions().collect_vec() {
                         let filter = InterRegionFilter {
                             src: &region,

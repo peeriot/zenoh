@@ -235,6 +235,19 @@ impl Hat {
         }
     }
 
+    /// The router that sourced a declaration, unless it already left the network. A link keeps
+    /// its mapping of such a router, and a neighbour may still relay a declaration of it; registered
+    /// now, it would never be undeclared, since only a router leaving the network undeclares what
+    /// it sourced.
+    fn get_declaring_router(&self, face: &FaceState, nodeid: NodeId) -> Option<ZenohIdProto> {
+        let router = self.get_router(face, nodeid)?;
+        if self.net().get_idx(&router).is_none() {
+            tracing::debug!(%router, "Ignoring a declaration of a router that left");
+            return None;
+        }
+        Some(router)
+    }
+
     fn unregister_router_entities(
         &mut self,
         removed_routers: HashSet<ZenohIdProto>,

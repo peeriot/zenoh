@@ -395,8 +395,8 @@ impl HatQueriesTrait for Hat {
     ) {
         debug_assert!(self.owns(ctx.src_face));
 
-        let Some(router) = self.get_router(ctx.src_face, node_id) else {
-            tracing::error!(%node_id, "Queryable from unknown router");
+        // get_declaring_router logs why it has none
+        let Some(router) = self.get_declaring_router(ctx.src_face, node_id) else {
             return;
         };
 
