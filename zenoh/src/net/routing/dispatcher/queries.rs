@@ -96,6 +96,14 @@ impl Face {
                 qabl_info,
             );
 
+            // the hat may refuse the queryable, e.g. one of a router that already left
+            if tables.hats[region]
+                .remote_queryables_of(ctx.tables, &res)
+                .is_none()
+            {
+                return;
+            }
+
             tables.hats[region].disable_query_routes(&mut res);
 
             for dst in tables.hats.regions().collect_vec() {

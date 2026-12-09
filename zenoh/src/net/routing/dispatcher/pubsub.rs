@@ -69,6 +69,14 @@ impl Face {
 
             hats[region].register_subscriber(ctx.reborrow(), id, res.clone(), node_id, sub_info);
 
+            // the hat may refuse the subscriber, e.g. one of a router that already left
+            if hats[region]
+                .remote_subscribers_of(ctx.tables, &res)
+                .is_none()
+            {
+                return;
+            }
+
             hats[region].disable_data_routes(&mut res);
 
             for dst in hats.regions().collect_vec() {
