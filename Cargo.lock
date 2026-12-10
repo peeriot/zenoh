@@ -2243,6 +2243,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases 0.2.2",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -5158,6 +5159,7 @@ dependencies = [
  "json5",
  "lazy_static",
  "libc",
+ "nix 0.29.0",
  "nonempty-collections",
  "once_cell",
  "petgraph 0.8.3",

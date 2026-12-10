@@ -131,6 +131,12 @@ zenoh-task = { workspace = true }
 zenoh-transport = { workspace = true }
 zenoh-util = { workspace = true }
 
+# reading when a scout arrived, to leave stale ones unanswered (`recv_fresh_scout`); multicast
+# scouting panics on other platforms until it is implemented there
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+nix = { workspace = true, features = ["net", "socket", "uio"] }
+
 [dev-dependencies]
 libc = { workspace = true }
 predicates = { workspace = true }
