@@ -14,6 +14,7 @@
 use std::{
     fmt::DebugStruct,
     ops::{Deref, Not},
+    panic::AssertUnwindSafe,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock, RwLock,
@@ -22,7 +23,8 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
+use futures::FutureExt;
+use tokio::sync::{watch, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use zenoh_core::{zasynclock, zcondfeat, zread, zwrite};
 use zenoh_link::Link;
 use zenoh_protocol::{
@@ -39,7 +41,9 @@ use crate::{
     unicast::{
         authentication::TransportAuthId,
         link::{LinkUnicastWithOpenAck, TransportLinkUnicastDirection},
-        transport_unicast_inner::{AddLinkResult, TransportStatus, TransportUnicastTrait},
+        transport_unicast_inner::{
+            AddLinkResult, TransportIdentity, TransportStatus, TransportUnicastTrait,
+        },
         universal::link::TransportLinkUnicastUniversal,
         TransportConfigUnicast,
     },
@@ -75,6 +79,29 @@ impl ClosableCallback {
     }
 }
 
+/// How far the teardown of a transport got (see [`TransportUnicastUniversal::delete`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TeardownState {
+    NotStarted,
+    Running,
+    /// finished, or cancelled because its runtime shut down
+    Ended,
+    Panicked,
+}
+
+/// Publishes how the teardown ended when dropped: when its task finishes, panics, or is
+/// cancelled because its runtime shuts down.
+struct TeardownEnd {
+    teardown: Arc<watch::Sender<TeardownState>>,
+    state: TeardownState,
+}
+
+impl Drop for TeardownEnd {
+    fn drop(&mut self) {
+        self.teardown.send_replace(self.state);
+    }
+}
+
 /*************************************/
 /*        UNIVERSAL TRANSPORT        */
 /*************************************/
@@ -96,15 +123,23 @@ pub(crate) struct TransportUnicastUniversal {
     pub(super) callback: Arc<ClosableCallback>,
     // Mutex for notification
     pub(super) status: Arc<AsyncMutex<TransportStatus>>,
+    // The zid that dialed the transport's first link, which is its only link without multilink
+    dialer: ZenohIdProto,
+    // Set once the transport loses its last link or starts its teardown; read without a lock
+    closing: Arc<AtomicBool>,
+    // How far the teardown got. It exists from the start, so it can be awaited before it starts.
+    teardown: Arc<watch::Sender<TeardownState>>,
     // Transport statistics
     #[cfg(feature = "stats")]
     pub(super) stats: zenoh_stats::TransportStats,
 }
 
 impl TransportUnicastUniversal {
+    /// `dialer` is the zid that dialed the link the transport is made for.
     pub fn make(
         manager: TransportManager,
         config: TransportConfigUnicast,
+        dialer: ZenohIdProto,
         #[cfg(feature = "shared-memory")] shm_context: Option<UnicastTransportShmContext>,
         #[cfg(feature = "stats")] stats: zenoh_stats::TransportStats,
     ) -> ZResult<Arc<dyn TransportUnicastTrait>> {
@@ -139,6 +174,9 @@ impl TransportUnicastUniversal {
             links: Arc::new(RwLock::new(TransportLinks::default())),
             callback: Arc::new(ClosableCallback::new()),
             status: Arc::new(AsyncMutex::new(TransportStatus::Uninitialized)),
+            dialer,
+            closing: Arc::new(AtomicBool::new(false)),
+            teardown: Arc::new(watch::channel(TeardownState::NotStarted).0),
             #[cfg(feature = "stats")]
             stats,
             #[cfg(feature = "shared-memory")]
@@ -151,12 +189,59 @@ impl TransportUnicastUniversal {
     /*************************************/
     /*           TERMINATION             */
     /*************************************/
-    pub(super) async fn delete(&self) -> ZResult<()> {
+    /// Tears the transport down and returns once that is done. Only the first call starts the
+    /// teardown, as a task of its own: it runs once however many clones of the transport call
+    /// this, and a caller that is cancelled (e.g. by an open's timeout) doesn't stop it halfway,
+    /// which would leave the transport closing in the manager for good.
+    pub(super) async fn delete(&self) {
+        let is_first = self.teardown.send_if_modified(|state| {
+            let is_first = *state == TeardownState::NotStarted;
+            if is_first {
+                *state = TeardownState::Running;
+            }
+            is_first
+        });
+        if is_first {
+            let transport = self.clone();
+            let mut end = TeardownEnd {
+                teardown: self.teardown.clone(),
+                state: TeardownState::Ended,
+            };
+            // Not on TX: a link's close waits for its TX task
+            zenoh_runtime::ZRuntime::Net.spawn(async move {
+                if let Err(panic) = AssertUnwindSafe(transport.tear_down()).catch_unwind().await {
+                    end.state = TeardownState::Panicked;
+                    drop(end);
+                    std::panic::resume_unwind(panic);
+                }
+            });
+        }
+        self.wait_for_teardown().await;
+    }
+
+    /// Waits until the teardown [`Self::delete`] starts has ended, also if it hasn't started yet.
+    pub(crate) async fn wait_for_teardown(&self) {
+        let end = *self
+            .teardown
+            .subscribe()
+            .wait_for(|state| matches!(state, TeardownState::Ended | TeardownState::Panicked))
+            .await
+            .expect("the transport holds the sender");
+        assert_ne!(
+            end,
+            TeardownState::Panicked,
+            "the teardown of the transport with peer {} panicked",
+            self.config.zid
+        );
+    }
+
+    async fn tear_down(&self) {
         tracing::debug!(
             "[{}] Closing transport with peer: {}",
             self.manager.config.zid,
             self.config.zid
         );
+        self.closing.store(true, Ordering::Release);
 
         // Mark the transport as no longer alive and keep the lock
         // to avoid concurrent new_transport and closing/closed notifications
@@ -170,16 +255,24 @@ impl TransportUnicastUniversal {
             let _ = l.close().await;
         }
 
-        // Notify the callback that we have closed the transport
-        if let Some(cb) = callback {
-            cb.closed();
+        // Notify the callback that we have closed the transport. It can block (the routing layer
+        // waits for its tasks), so not on this task's runtime: its one worker thread serves every
+        // transport of the process.
+        if let Some(cb) = callback.cloned() {
+            if let Err(e) = tokio::task::spawn_blocking(move || cb.closed()).await {
+                if e.is_panic() {
+                    std::panic::resume_unwind(e.into_panic());
+                }
+                // otherwise cancelled: the runtime is shutting down, so is the transport
+            }
         }
         // Delete the transport on the manager - this should be the last step to ensure that no new transport to the same peer can be added while we are closing this transport.
         // We also drop the status_guard, to avoid deadlock due to different lock acquisition order in init_existing_transport unicast.
         // The lock is no longer needed at this point, as we have already marked the transport as not alive and taken the callback to notify it of the closure.
         drop(status_guard);
-        let _ = self.manager.del_transport_unicast(&self.config.zid).await;
-        Ok(())
+        self.manager
+            .del_transport_unicast(&self.config.zid, self.get_identity())
+            .await;
     }
 
     pub(crate) async fn del_link(&self, link: Link) -> ZResult<()> {
@@ -199,13 +292,16 @@ impl TransportUnicastUniversal {
         };
         if is_last {
             *status_guard = TransportStatus::Closed;
+            self.closing.store(true, Ordering::Release);
         }
         drop(status_guard);
 
-        // Notify the callback
+        // Notify the callback. If that fails, the links still get closed and the transport torn
+        // down: it is already closing, and a closing transport refuses new links.
+        let mut notified = Ok(());
         if let Some(callback) = self.callback.get().cloned() {
             let associated_link = associated_link.clone();
-            tokio::task::spawn_blocking(move || {
+            notified = tokio::task::spawn_blocking(move || {
                 callback.del_link(link);
                 if let Some(asl) = &associated_link {
                     callback.del_link(Link::new_unicast(
@@ -215,7 +311,7 @@ impl TransportUnicastUniversal {
                     ));
                 }
             })
-            .await?;
+            .await;
         }
 
         // Associated link must also be closed. run both close calls, return whichever failed first
@@ -228,9 +324,20 @@ impl TransportUnicastUniversal {
         let (close_stl_res, close_asl_res) = tokio::join!(stl.close(), close_asl);
 
         if is_last {
-            self.delete().await?;
+            self.delete().await;
         }
+        notified?;
         close_stl_res.and(close_asl_res)
+    }
+
+    /// Whether the transport lost its last link or started its teardown; it refuses new links.
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
+    /// The zid that dialed the transport's first link (its only one without multilink).
+    pub(crate) fn get_dialer(&self) -> ZenohIdProto {
+        self.dialer
     }
 
     async fn sync(
@@ -371,6 +478,14 @@ impl TransportUnicastTrait for TransportUnicastUniversal {
         self.config.zid
     }
 
+    fn get_identity(&self) -> TransportIdentity {
+        TransportIdentity::from(&self.teardown)
+    }
+
+    fn as_universal(&self) -> Option<&TransportUnicastUniversal> {
+        Some(self)
+    }
+
     fn get_whatami(&self) -> WhatAmI {
         self.config.whatami
     }
@@ -430,7 +545,8 @@ impl TransportUnicastTrait for TransportUnicastUniversal {
             p.push_transport_message(msg, Priority::Background);
         }
         // Terminate and clean up the transport
-        self.delete().await
+        self.delete().await;
+        Ok(())
     }
 
     async fn close_link(&self, link: Link) -> ZResult<()> {

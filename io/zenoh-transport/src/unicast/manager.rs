@@ -41,8 +41,9 @@ use crate::unicast::establishment::ext::auth::Auth;
 use crate::unicast::establishment::ext::multilink::MultiLink;
 use crate::{
     unicast::{
+        link::TransportLinkUnicastDirection,
         lowlatency::transport::TransportUnicastLowlatency,
-        transport_unicast_inner::{InitTransportError, TransportUnicastTrait},
+        transport_unicast_inner::{InitTransportError, TransportIdentity, TransportUnicastTrait},
         universal::transport::TransportUnicastUniversal,
         TransportConfigUnicast, TransportUnicast,
     },
@@ -701,6 +702,10 @@ impl TransportManager {
                 TransportUnicastUniversal::make(
                     self.clone(),
                     config.clone(),
+                    match link.inner_config().direction {
+                        TransportLinkUnicastDirection::Outbound => self.config.zid,
+                        TransportLinkUnicastDirection::Inbound => config.zid,
+                    },
                     #[cfg(feature = "shared-memory")]
                     shm_context,
                     #[cfg(feature = "stats")]
@@ -715,6 +720,8 @@ impl TransportManager {
             match t.add_link(link, other_initial_sn, other_lease).await {
                 Ok(val) => val,
                 Err(e) => {
+                    // Its teardown removes it from the transports, which needs the lock
+                    drop(guard);
                     let _ = t.close(e.3).await;
                     return Err(InitTransportError::Link(Box::new(e)));
                 }
@@ -736,7 +743,12 @@ impl TransportManager {
         transport_error!(ack.send_open_ack().await, close::reason::GENERIC);
 
         // Add the transport transport to the list of active transports
-        guard.insert(config.zid, t.clone());
+        let replaced = guard.insert(config.zid, t.clone());
+        assert!(
+            replaced.is_none(),
+            "the transports had none with peer {} when this one was made",
+            config.zid
+        );
         drop(guard);
 
         start_tx();
@@ -798,31 +810,66 @@ impl TransportManager {
         other_initial_sn: TransportSn,
         other_lease: Duration,
     ) -> ZResult<TransportUnicast> {
-        // First verify if the transport already exists
-        let init_result = {
+        // First verify if the transport already exists. A universal transport without multilink
+        // keeps the one link it was created with: a new link from the same peer either replaces
+        // the whole transport or is refused (see `decide_on_reconnect`), and the decision is
+        // taken again after each wait.
+        let init_result = loop {
             let guard = zasynclock!(self.state.unicast.transports);
-            match guard.get(&config.zid) {
-                Some(transport) => {
-                    let transport = transport.clone();
-                    drop(guard);
-                    self.init_existing_transport_unicast(
+            let Some(existing) = guard.get(&config.zid).cloned() else {
+                break self
+                    .init_new_transport_unicast(config, link, other_initial_sn, other_lease, guard)
+                    .await;
+            };
+            drop(guard);
+            let reconnect_to = existing.as_universal().filter(|universal| {
+                zcondfeat!(
+                    "transport_multilink",
+                    universal.get_config().multilink.is_none(),
+                    true
+                )
+            });
+            let Some(reconnect_to) = reconnect_to else {
+                break self
+                    .init_existing_transport_unicast(
                         config,
                         link,
                         other_initial_sn,
                         other_lease,
-                        transport,
+                        existing,
                     )
-                    .await
+                    .await;
+            };
+            match decide_on_reconnect(self.zid(), link.inner_config().direction, reconnect_to) {
+                Reconnect::Replace => {
+                    tracing::debug!(
+                        "{} New link {} with peer {} replaces its transport",
+                        self.zid(),
+                        link,
+                        config.zid
+                    );
+                    reconnect_to
+                        .close(close::reason::GENERIC)
+                        .await
+                        .expect("closing a universal transport doesn't fail");
                 }
-                None => {
-                    self.init_new_transport_unicast(
-                        config,
+                Reconnect::AwaitTeardown => reconnect_to.wait_for_teardown().await,
+                Reconnect::Refuse { why, reason } => {
+                    let e = zerror!(
+                        "{} Refusing link {} with peer {}: {}",
+                        self.zid(),
                         link,
-                        other_initial_sn,
-                        other_lease,
-                        guard,
-                    )
-                    .await
+                        config.zid,
+                        why
+                    );
+                    tracing::debug!("{e}");
+                    let (l, asl) = link.fail();
+                    break Err(InitTransportError::Link(Box::new((
+                        e.into(),
+                        l,
+                        asl,
+                        reason,
+                    ))));
                 }
             }
         };
@@ -928,15 +975,28 @@ impl TransportManager {
             .collect()
     }
 
-    pub(super) async fn del_transport_unicast(&self, peer: &ZenohIdProto) -> ZResult<()> {
-        zasynclock!(self.state.unicast.transports)
-            .remove(peer)
-            .ok_or_else(|| {
-                let e = zerror!("Can not delete the transport of peer: {}", peer);
-                tracing::trace!("{}", e);
-                e
-            })?;
-        Ok(())
+    /// Removes the transport with `peer` if it is the one given by `identity`. A transport that
+    /// failed before it was added isn't there, and another one with the same peer may have been
+    /// added since; both are left alone.
+    pub(super) async fn del_transport_unicast(
+        &self,
+        peer: &ZenohIdProto,
+        identity: TransportIdentity,
+    ) {
+        let mut guard = zasynclock!(self.state.unicast.transports);
+        match guard.get(peer) {
+            Some(transport) if transport.get_identity() == identity => {
+                guard.remove(peer);
+            }
+            Some(_) => tracing::trace!(
+                "Not deleting the transport with peer {}: a newer one replaced it",
+                peer
+            ),
+            None => tracing::trace!(
+                "Not deleting the transport with peer {}: it was never added",
+                peer
+            ),
+        }
     }
 
     pub(crate) async fn handle_new_link_unicast(&self, link: LinkUnicast) {
@@ -981,5 +1041,55 @@ impl TransportManager {
 impl TransportManager {
     pub fn get_auth_handle_unicast(&self) -> Arc<Auth> {
         self.state.unicast.authenticator.clone()
+    }
+}
+
+/// What a new link from a peer does to the universal transport without multilink that the
+/// peer already has.
+enum Reconnect {
+    /// close the transport, then look again (normally there is none with the peer then)
+    Replace,
+    /// wait until the closing transport is torn down, then decide again
+    AwaitTeardown,
+    Refuse {
+        why: &'static str,
+        reason: u8,
+    },
+}
+
+/// Ranks the new link against the transport's only link by who dialed them: a link dialed by
+/// the lower zid outranks one dialed by the higher zid, so both sides end up on the same link.
+/// A tie (the same zid dialed both) keeps the existing link when accepting: the peer dialed
+/// twice. When dialing, the peer has already accepted the new link, so the transport follows
+/// it. A closing transport, whose link died, refuses an accepted link (its dialer retries) and
+/// is waited for when dialing, as the peer already holds the new link.
+fn decide_on_reconnect(
+    own_zid: ZenohIdProto,
+    new_link: TransportLinkUnicastDirection,
+    existing: &TransportUnicastUniversal,
+) -> Reconnect {
+    let peer_zid = existing.get_zid();
+    match new_link {
+        TransportLinkUnicastDirection::Inbound if existing.is_closing() => Reconnect::Refuse {
+            why: "its transport is closing",
+            reason: close::reason::GENERIC,
+        },
+        TransportLinkUnicastDirection::Inbound if peer_zid < existing.get_dialer() => {
+            Reconnect::Replace
+        }
+        TransportLinkUnicastDirection::Inbound => Reconnect::Refuse {
+            why: "the transport's link outranks it",
+            reason: close::reason::MAX_LINKS,
+        },
+        TransportLinkUnicastDirection::Outbound if existing.is_closing() => {
+            Reconnect::AwaitTeardown
+        }
+        TransportLinkUnicastDirection::Outbound if existing.get_dialer() < own_zid => {
+            Reconnect::Refuse {
+                why: "the transport's link outranks it",
+                reason: close::reason::MAX_LINKS,
+            }
+        }
+        TransportLinkUnicastDirection::Outbound => Reconnect::Replace,
     }
 }

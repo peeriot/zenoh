@@ -26,7 +26,10 @@ use zenoh_result::ZResult;
 
 use super::link::{LinkUnicastWithOpenAck, MaybeOpenAck};
 use crate::{
-    unicast::{link::TransportLinkUnicast, TransportConfigUnicast},
+    unicast::{
+        link::TransportLinkUnicast, universal::transport::TransportUnicastUniversal,
+        TransportConfigUnicast,
+    },
     TransportPeerEventHandler,
 };
 
@@ -53,6 +56,17 @@ pub(crate) type AddLinkResult<'a> = Result<
 >;
 pub(crate) type InitTransportResult = Result<Arc<dyn TransportUnicastTrait>, InitTransportError>;
 
+/// Tells transports apart, also across clones of one transport: the address of state its clones
+/// share. Two transports that exist at the same time never have the same one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct TransportIdentity(usize);
+
+impl<T> From<&Arc<T>> for TransportIdentity {
+    fn from(shared: &Arc<T>) -> Self {
+        TransportIdentity(Arc::as_ptr(shared) as usize)
+    }
+}
+
 pub(crate) enum TransportStatus {
     Uninitialized,
     Alive,
@@ -71,6 +85,10 @@ pub(crate) trait TransportUnicastTrait: Send + Sync {
 
     async fn get_status(&self) -> AsyncMutexGuard<'_, TransportStatus>;
     fn get_zid(&self) -> ZenohIdProto;
+    fn get_identity(&self) -> TransportIdentity;
+    /// The universal transport, which a reconnect from the same peer replaces instead of being
+    /// merged into it (see `TransportManager::init_transport_unicast`); `None` for low-latency.
+    fn as_universal(&self) -> Option<&TransportUnicastUniversal>;
     fn get_whatami(&self) -> WhatAmI;
     fn get_callback(&self) -> Option<Arc<dyn TransportPeerEventHandler>>;
     fn get_links(&self) -> Vec<Link>;

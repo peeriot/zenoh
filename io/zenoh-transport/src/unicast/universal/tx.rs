@@ -106,13 +106,7 @@ impl TransportUnicastUniversal {
                     // Do not enqueue a Close frame on an unresponsive pipeline:
                     // push_transport_message can wait indefinitely for a free batch,
                     // preventing teardown from cancelling the stalled TX task.
-                    if let Err(e) = transport.delete().await {
-                        tracing::error!(
-                            "Error closing transport with {}: {}",
-                            transport.config.zid,
-                            e
-                        );
-                    }
+                    transport.delete().await;
                 }
             });
         }

@@ -74,7 +74,7 @@ impl TransportUnicastUniversal {
         // to finish in the link close() joining the rx handle
         zenoh_runtime::ZRuntime::Net.spawn(async move {
             if session {
-                let _ = c_transport.delete().await;
+                c_transport.delete().await;
             } else {
                 let _ = c_transport.del_link(c_link).await;
             }
