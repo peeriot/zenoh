@@ -38,7 +38,10 @@ use crate::{
     unicast::{
         authentication::TransportAuthId,
         link::{LinkUnicastWithOpenAck, TransportLinkUnicast},
-        transport_unicast_inner::{AddLinkResult, TransportStatus, TransportUnicastTrait},
+        transport_unicast_inner::{
+            AddLinkResult, TransportIdentity, TransportStatus, TransportUnicastTrait,
+        },
+        universal::transport::TransportUnicastUniversal,
         TransportConfigUnicast,
     },
     TransportManager, TransportPeerEventHandler,
@@ -148,7 +151,9 @@ impl TransportUnicastLowlatency {
         // We also drop the status_guard, to avoid deadlock due to different lock acquisition order in init_existing_transport unicast.
         // The lock is no longer needed at this point, as we have already marked the transport as not alive and taken the callback to notify it of the closure.
         drop(status_guard);
-        let _ = self.manager.del_transport_unicast(&self.config.zid).await;
+        self.manager
+            .del_transport_unicast(&self.config.zid, self.get_identity())
+            .await;
         Ok(())
     }
 
@@ -195,6 +200,14 @@ impl TransportUnicastTrait for TransportUnicastLowlatency {
 
     fn get_zid(&self) -> ZenohIdProto {
         self.config.zid
+    }
+
+    fn get_identity(&self) -> TransportIdentity {
+        TransportIdentity::from(&self.status)
+    }
+
+    fn as_universal(&self) -> Option<&TransportUnicastUniversal> {
+        None
     }
 
     fn get_auth_ids(&self) -> TransportAuthId {

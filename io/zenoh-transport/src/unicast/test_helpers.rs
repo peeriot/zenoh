@@ -32,7 +32,10 @@ use crate::{
     unicast::{
         authentication::TransportAuthId,
         link::LinkUnicastWithOpenAck,
-        transport_unicast_inner::{AddLinkResult, TransportStatus, TransportUnicastTrait},
+        transport_unicast_inner::{
+            AddLinkResult, TransportIdentity, TransportStatus, TransportUnicastTrait,
+        },
+        universal::transport::TransportUnicastUniversal,
         TransportConfigUnicast, TransportManagerBuilderUnicast, TransportUnicast,
     },
     TransportManager, TransportPeerEventHandler,
@@ -70,6 +73,14 @@ impl TransportUnicastTrait for MockTransportUnicastInner {
 
     fn get_zid(&self) -> ZenohIdProto {
         self.zid
+    }
+
+    fn get_identity(&self) -> TransportIdentity {
+        unimplemented!("MockTransportUnicastInner::get_identity")
+    }
+
+    fn as_universal(&self) -> Option<&TransportUnicastUniversal> {
+        unimplemented!("MockTransportUnicastInner::as_universal")
     }
 
     fn get_whatami(&self) -> WhatAmI {

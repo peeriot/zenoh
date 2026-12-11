@@ -1069,6 +1069,15 @@ impl Runtime {
         }
         tracing::info!("Listening scout messages on {}", sockaddr);
 
+        // the kernel stamps each datagram with when it arrived, for `recv_fresh_scout`
+        #[cfg(target_os = "linux")]
+        nix::sys::socket::setsockopt(
+            &socket,
+            nix::sys::socket::sockopt::ReceiveTimestampns,
+            &true,
+        )
+        .map_err(|err| zerror!("Unable to set SO_TIMESTAMPNS option: {}", err))?;
+
         // Must set to nonblocking according to the doc of tokio
         // https://docs.rs/tokio/latest/tokio/net/struct.UdpSocket.html#notes
         socket.set_nonblocking(true)?;
@@ -1726,7 +1735,7 @@ impl Runtime {
         let mut backoff = ScoutRecvBackoff::new();
         tracing::debug!("Waiting for UDP datagram...");
         loop {
-            let (n, peer) = match mcast_socket.recv_from(&mut buf).await {
+            let (n, peer) = match recv_fresh_scout(mcast_socket, &mut buf, MAX_SCOUT_AGE).await {
                 Ok(datagram) => {
                     backoff.reset();
                     datagram
@@ -1942,6 +1951,120 @@ fn scout_socket_addrs(sockets: &[ScoutSocket]) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// How long a scout may have waited in the multicast socket and still be answered. A node that
+/// is still scouting sends a new scout at least this often, so an older one has been replaced. One
+/// that waited longer, e.g. while this node was stopped (`SIGSTOP`) or stalled, may come from a
+/// port that another process holds by now: a hello to it would make that process connect to a
+/// node it never scouted for, which can join two separate systems on one machine.
+const MAX_SCOUT_AGE: Duration = SCOUT_MAX_PERIOD;
+
+/// [`UdpSocket::recv_from`] on the multicast socket, skipping each datagram that waited in the
+/// socket longer than `max_age` ([`MAX_SCOUT_AGE`] but in tests), by the arrival time the kernel
+/// stamped it with (see [`Runtime::bind_mcast_port`]).
+#[cfg(target_os = "linux")]
+async fn recv_fresh_scout(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+    max_age: Duration,
+) -> std::io::Result<(usize, SocketAddr)> {
+    loop {
+        let fresh = socket
+            .async_io(tokio::io::Interest::READABLE, || {
+                recv_if_fresh(socket, &mut *buf, max_age)
+            })
+            .await?;
+        if let Some(datagram) = fresh {
+            return Ok(datagram);
+        }
+    }
+}
+
+/// Not implemented outside Linux: panics, so multicast scouting fails at its start instead of
+/// answering stale scouts unnoticed.
+#[cfg(not(target_os = "linux"))]
+async fn recv_fresh_scout(
+    socket: &UdpSocket,
+    // the Linux version's signature, which the responder calls
+    _buf: &mut [u8],
+    _max_age: Duration,
+) -> std::io::Result<(usize, SocketAddr)> {
+    panic!(
+        "can't answer the scouts arriving on {:?}: multicast scouting needs the time each scout \
+         arrived, to leave unanswered those that waited longer than {MAX_SCOUT_AGE:?} (e.g. while \
+         this process was stopped). A hello to such a scout's port, which another process may \
+         hold by now, makes that process connect to this node. Only Linux is implemented \
+         (`recv_fresh_scout` reads SO_TIMESTAMPNS); implement it for this platform, or disable \
+         multicast scouting",
+        socket.local_addr()
+    )
+}
+
+/// Reads one datagram from `socket`, which must be readable, and returns its length and sender,
+/// or nothing if it waited longer than `max_age`.
+#[cfg(target_os = "linux")]
+fn recv_if_fresh(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+    max_age: Duration,
+) -> std::io::Result<Option<(usize, SocketAddr)>> {
+    use std::os::fd::AsRawFd;
+
+    use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags, SockaddrStorage};
+
+    let mut iov = [std::io::IoSliceMut::new(buf)];
+    let mut cmsg_buf = nix::cmsg_space!(nix::sys::time::TimeSpec);
+    let msg = recvmsg::<SockaddrStorage>(
+        socket.as_raw_fd(),
+        &mut iov,
+        Some(&mut cmsg_buf),
+        MsgFlags::empty(),
+    )?;
+    // `bind_mcast_port` turns on SO_TIMESTAMPNS and no other control message
+    let arrival = match msg.cmsgs()?.next() {
+        Some(ControlMessageOwned::ScmTimestampns(stamp)) => Duration::from(stamp),
+        Some(other) => panic!("a multicast scout came with the control message {other:?}"),
+        None => panic!("a multicast scout came without the arrival time SO_TIMESTAMPNS stamps"),
+    };
+    let sender = msg.address.expect("a UDP datagram has a sender");
+    let peer = if let Some(v4) = sender.as_sockaddr_in() {
+        SocketAddr::from(std::net::SocketAddrV4::from(*v4))
+    } else if let Some(v6) = sender.as_sockaddr_in6() {
+        SocketAddr::from(std::net::SocketAddrV6::from(*v6))
+    } else {
+        unreachable!("a UDP datagram's sender is an IPv4 or IPv6 address")
+    };
+    // a clock stepped back since the arrival makes the age negative: the datagram is fresh
+    let age = get_kernel_realtime().saturating_sub(arrival);
+    if age > max_age {
+        tracing::debug!(
+            "Ignore UDP datagram from {}: it waited {:?} to be read, its sender scouted anew since",
+            peer,
+            age
+        );
+        Ok(None)
+    } else {
+        Ok(Some((msg.bytes, peer)))
+    }
+}
+
+/// The kernel's `CLOCK_REALTIME`, the clock it stamps datagrams with, read with the system call
+/// itself rather than through libc: libfaketime, which tests use to skew a process's clock,
+/// replaces libc's `clock_gettime`, and would make every datagram look as old as the skew.
+#[cfg(target_os = "linux")]
+fn get_kernel_realtime() -> Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `clock_gettime` writes one `timespec` to the pointer it gets, which `now` is.
+    let result = unsafe { libc::syscall(libc::SYS_clock_gettime, libc::CLOCK_REALTIME, &mut now) };
+    assert_eq!(result, 0, "CLOCK_REALTIME is always readable");
+    Duration::new(
+        u64::try_from(now.tv_sec).expect("the realtime clock is after 1970"),
+        u32::try_from(now.tv_nsec).expect("a timespec's nanoseconds are below a second"),
+    )
+}
+
 /// Retry delay for a failing read on a scout socket. A socket that errors on every
 /// read would otherwise spin its receive loop at full speed for as long as it lives.
 struct ScoutRecvBackoff(Duration);
@@ -2020,6 +2143,36 @@ mod tests {
             .expect("timed out waiting for loopback multicast packet")
             .unwrap();
         assert_eq!(&buf[..n], payload);
+    }
+
+    /// The kernel stamps the arrival in real time, so the test waits for real, with a short
+    /// maximum age.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scout_that_waited_too_long_to_be_read_is_skipped() {
+        let iface = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let group = IpAddr::V4(Ipv4Addr::new(224, 0, 0, 224));
+        let rx = Runtime::bind_mcast_port(&SocketAddr::new(group, 0), &[iface], 1)
+            .await
+            .unwrap();
+        let dst = SocketAddr::new(group, rx.local_addr().unwrap().port());
+        let tx = Runtime::bind_ucast_port(iface, 1).unwrap();
+
+        // long enough that the fresh datagram is read within it on a loaded machine
+        let max_age = Duration::from_secs(1);
+        tx.send_multicast(b"stale", dst).await.unwrap();
+        tokio::time::sleep(max_age * 2).await;
+        tx.send_multicast(b"fresh", dst).await.unwrap();
+
+        let mut buf = [0; 256];
+        let (n, _) = timeout(
+            Duration::from_secs(2),
+            recv_fresh_scout(&rx, &mut buf, max_age),
+        )
+        .await
+        .expect("timed out waiting for the fresh datagram")
+        .unwrap();
+        assert_eq!(&buf[..n], b"fresh");
     }
 
     /// Waits for a transport to `zid` whose session has recorded `endpoint` as the one it
