@@ -1614,10 +1614,16 @@ impl Runtime {
         addr: &SocketAddr,
         timeout: std::time::Duration,
     ) -> ZResult<()> {
+        // One connect at a time. The sockets are read by one task, and a transport that opens blocks
+        // it until it gets the lock of the manager's transports (see `new_unicast`). Another connect
+        // of the same task could hold that lock or be next in line for it, and would never run again.
+        let connecting = tokio::sync::Mutex::new(());
+        let connecting = &connecting;
         let scout = async {
             Runtime::scout(sockets, what, addr, move |hello| async move {
                 tracing::info!("Found {:?}", hello);
                 if !hello.locators.is_empty() {
+                    let _connecting = connecting.lock().await;
                     if self.connect(&hello.zid, &hello.locators).await {
                         return Loop::Break;
                     }
@@ -2173,6 +2179,64 @@ mod tests {
         .expect("timed out waiting for the fresh datagram")
         .unwrap();
         assert_eq!(&buf[..n], b"fresh");
+    }
+
+    /// Two routers answer a client on two of its sockets at once, and the first one dialed never
+    /// completes the handshake: the client must not dial the other one meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_dials_one_scouted_router_at_a_time() {
+        let iface = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let group = IpAddr::V4(Ipv4Addr::new(224, 0, 0, 224));
+        let responder = Runtime::bind_mcast_port(&SocketAddr::new(group, 0), &[iface], 1)
+            .await
+            .unwrap();
+        let group = SocketAddr::new(group, responder.local_addr().unwrap().port());
+        let sockets = [(); 2].map(|()| Runtime::bind_ucast_port(iface, 1).unwrap());
+        let routers = [
+            tokio::net::TcpListener::bind((iface, 0)).await.unwrap(),
+            tokio::net::TcpListener::bind((iface, 0)).await.unwrap(),
+        ];
+        let mut config = Config::default();
+        config.insert_json5("mode", r#""client""#).unwrap();
+        let client = RuntimeBuilder::new(config).build().await.unwrap();
+
+        let answer_scouts = async {
+            let mut scouts = vec![];
+            for _ in &sockets {
+                let mut buf = [0; 256];
+                scouts.push(responder.recv_from(&mut buf).await.unwrap().1);
+            }
+            for (router, scout) in routers.iter().zip(scouts) {
+                let address = router.local_addr().unwrap();
+                let hello: ScoutingMessage = HelloProto {
+                    version: zenoh_protocol::VERSION,
+                    whatami: WhatAmI::Router,
+                    zid: ZenohIdProto::rand(),
+                    locators: vec![format!("tcp/{address}").parse().unwrap()],
+                }
+                .into();
+                let mut wbuf = vec![];
+                Zenoh080::new().write(&mut wbuf.writer(), &hello).unwrap();
+                responder.send_to(&wbuf, scout).await.unwrap();
+            }
+            let dialed = tokio::select! {
+                dialed = routers[0].accept() => (dialed, &routers[1]),
+                dialed = routers[1].accept() => (dialed, &routers[0]),
+            };
+            let (_handshake_pending, other) = (dialed.0.unwrap(), dialed.1);
+            timeout(Duration::from_secs(1), other.accept()).await
+        };
+
+        let both_dialed = tokio::select! {
+            res = client.connect_first(
+                &sockets,
+                WhatAmI::Router.into(),
+                &group,
+                Duration::from_secs(10),
+            ) => panic!("no router completes a handshake, but the connect ended: {res:?}"),
+            other = answer_scouts => other.is_ok(),
+        };
+        assert!(!both_dialed, "dialed both routers at once");
     }
 
     /// Waits for a transport to `zid` whose session has recorded `endpoint` as the one it
