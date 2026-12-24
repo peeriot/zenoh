@@ -15,7 +15,7 @@ use std::{
     fmt,
     ops::Add,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard,
     },
     time::{Duration, Instant},
@@ -55,12 +55,51 @@ type BoxedWBatch = Box<WBatch>;
 
 const RBLEN: usize = QueueSizeConf::MAX;
 
+/// How many bytes of batches a link may use beyond its queue sizes, over all its priorities, for
+/// non droppable messages to a peer that is slow to take them.
+///
+/// Senders serve other peers too, so they must not wait for one that is slow or gone: they leave
+/// their messages in these batches and go on. They only wait once the batches are used up. More of
+/// them means more data ahead of a new message on a slow link, and more to send on close, for which
+/// a session has 10 s: a link of 1 Mbit/s just gets rid of this much in that time.
+const EXTRA_BATCHES_SIZE: usize = 1 << 20;
+
+// The ring buffers to the link hold the batches of the queue, the extra ones, and the ephemeral ones:
+// at most one stop fragment behind each other batch, and the few of transport messages. Links with
+// small batches run out of extra ones here, before they use up `EXTRA_BATCHES_SIZE`.
+const RBLEN_OUT: usize = 256;
+const EXTRA_BATCHES: usize = RBLEN_OUT / 2 - 2 * RBLEN;
+
+/// How many batches of higher priorities pass a queue whose sender waits for a batch before one of
+/// its own is sent, and how many of its own come back before one is kept from droppable messages. The
+/// sender then waits no longer than the link needs for these, however much others send.
+///
+/// Only the messages of priority Control all go first, as those that follow may use what they
+/// declare. They are declarations, interests and routing messages, no user data, so they end.
+const MAX_PASSED: u8 = 8;
+
+/// How many batches of one priority there are.
+#[derive(Default)]
+struct BatchCounts {
+    // In the refill ring buffer
+    refilled: AtomicUsize,
+    // Beyond the queue size, wherever they are
+    extra: AtomicUsize,
+    // Whether the next one in the refill ring buffer is kept for the sender that waits for room
+    is_reserved: AtomicBool,
+}
+
 // Inner structure to reuse serialization batches
 struct StageInRefill {
     n_ref_r: Waiter,
     s_ref_r: RingBufferReader<BoxedWBatch, RBLEN>,
     batch_config: (usize, BatchConfig),
     batch_allocs: usize,
+    counts: Arc<BatchCounts>,
+    writing: Arc<Writing>,
+    status: Arc<TransmissionPipelineStatus>,
+    // The index of the queue
+    idx: usize,
 }
 
 #[derive(Debug)]
@@ -73,9 +112,16 @@ impl fmt::Display for TransportClosed {
 impl std::error::Error for TransportClosed {}
 
 impl StageInRefill {
-    fn pull(&mut self) -> Option<BoxedWBatch> {
+    fn pull(&mut self, is_yielding: bool) -> Option<BoxedWBatch> {
+        if is_yielding && self.counts.is_reserved.load(Ordering::Relaxed) {
+            return None;
+        }
         match self.s_ref_r.pull() {
-            Some(b) => Some(b),
+            Some(b) => {
+                self.counts.refilled.fetch_sub(1, Ordering::Relaxed);
+                self.counts.is_reserved.store(false, Ordering::Relaxed);
+                Some(b)
+            }
             None if self.batch_allocs < self.batch_config.0 => {
                 self.batch_allocs += 1;
                 Some(Box::new(WBatch::new(self.batch_config.1)))
@@ -84,8 +130,36 @@ impl StageInRefill {
         }
     }
 
-    fn wait(&self) -> bool {
-        self.n_ref_r.wait().is_ok()
+    /// Returns a batch beyond the queue size, or `None` if the link uses too many already, has been
+    /// stuck in one for `wait_before_close`, or takes no more of this priority.
+    fn pull_extra(&mut self) -> Option<BoxedWBatch> {
+        let batch_config = self.batch_config.1;
+        if self.status.is_gone(self.idx)
+            || !self.writing.keeps_up(self.status.waits.wait_before_close)
+            || self.counts.extra.load(Ordering::Relaxed) == EXTRA_BATCHES
+            || !self.status.reserve_extra(batch_config.mtu as usize)
+        {
+            return None;
+        }
+        self.counts.extra.fetch_add(1, Ordering::Relaxed);
+        Some(Box::new(WBatch::new(batch_config)))
+    }
+
+    fn uses_extra(&self) -> bool {
+        self.counts.extra.load(Ordering::Relaxed) > 0
+    }
+
+    /// Waits for a batch while the peer keeps up, i.e. takes each one within `wait_before_drop`.
+    /// Returns `false` if it doesn't. `start` is when the caller first waited.
+    fn wait_keeping_up(&self, start: &mut Option<Instant>) -> Result<bool, TransportClosed> {
+        let start = *start.get_or_insert_with(Instant::now);
+        let deadline =
+            || self.writing.since().unwrap_or(start) + self.status.waits.wait_before_drop;
+        self.status.set_waiting(self.idx, true);
+        let has_batch = self.wait_deadline(deadline());
+        self.status.set_waiting(self.idx, false);
+        // Without a batch, the link may still have gone on to the next one
+        Ok(has_batch? || Instant::now() < deadline())
     }
 
     fn wait_deadline(&self, instant: Instant) -> Result<bool, TransportClosed> {
@@ -94,6 +168,26 @@ impl StageInRefill {
             Err(WaitDeadlineError::Deadline) => Ok(false),
             Err(WaitDeadlineError::WaitError) => Err(TransportClosed),
         }
+    }
+}
+
+/// Since when the link has been writing its current batch, `None` if it isn't writing any: the peer
+/// took all the batches before it. One for all priorities, or for each if the link supports them.
+#[derive(Default)]
+struct Writing(Mutex<Option<Instant>>);
+
+impl Writing {
+    fn since(&self) -> Option<Instant> {
+        *zlock!(self.0)
+    }
+
+    fn set(&self, since: Option<Instant>) {
+        *zlock!(self.0) = since;
+    }
+
+    /// Whether the peer takes the current batch within `time`, so far.
+    fn keeps_up(&self, time: Duration) -> bool {
+        self.since().map_or(true, |since| since.elapsed() < time)
     }
 }
 
@@ -113,8 +207,9 @@ struct AtomicBackoff {
 // Inner structure to link the initial stage with the final stage of the pipeline
 struct StageInOut {
     n_out_w: Notifier,
-    s_out_w: RingBufferWriter<BoxedWBatch, RBLEN>,
+    s_out_w: RingBufferWriter<BoxedWBatch, RBLEN_OUT>,
     atomic_backoff: Arc<AtomicBackoff>,
+    status: Arc<TransmissionPipelineStatus>,
 }
 
 impl StageInOut {
@@ -127,10 +222,18 @@ impl StageInOut {
     }
 
     #[inline]
-    fn move_batch(&mut self, batch: BoxedWBatch) {
-        let _ = self.s_out_w.push(batch);
+    fn move_batch(&mut self, batch: BoxedWBatch) -> Result<(), TransportClosed> {
+        if self.s_out_w.push(batch).is_some() {
+            // Not expected, see `RBLEN_OUT`. Going on would lose messages without a notice. The peer
+            // of a unicast transport misses the KeepAlives then and closes it. A multicast transport
+            // has nothing that closes it: it no longer sends, but goes on receiving.
+            tracing::error!("No room for a batch: the transmission pipeline is disabled");
+            self.status.set_disabled(true);
+            return Err(TransportClosed);
+        }
         self.atomic_backoff.bytes.store(0, Ordering::Relaxed);
         let _ = self.n_out_w.notify();
+        Ok(())
     }
 }
 
@@ -151,6 +254,12 @@ impl Current {
         self.status
             .pending
             .fetch_and(!self.prioflag, Ordering::Relaxed);
+    }
+
+    /// Takes the batch to send it, unless a sender that waits for its [`Turn`] left it empty.
+    fn take_batch(&mut self) -> Option<BoxedWBatch> {
+        self.batch.as_ref().filter(|batch| !batch.is_empty())?;
+        self.batch.take()
     }
 }
 
@@ -278,34 +387,76 @@ impl Deadline {
     }
 }
 
+/// The turn of a sender of non droppable messages to wait for the peer to make room. Whoever has it
+/// waits without the lock of the [`StageIn`], and the other senders wait for the turn.
+struct Turn<'a> {
+    mutex: &'a Mutex<()>,
+    guard: Option<MutexGuard<'a, ()>>,
+}
+
+impl Turn<'_> {
+    fn is_held(&self) -> bool {
+        self.guard.is_some()
+    }
+
+    fn wait(&mut self) {
+        self.guard = Some(zlock!(self.mutex));
+    }
+
+    fn try_take(&mut self) -> bool {
+        if self.guard.is_none() {
+            self.guard = self.mutex.try_lock().ok();
+        }
+        self.is_held()
+    }
+}
+
 // This is the initial stage of the pipeline where messages are serliazed on
 struct StageIn {
     s_ref: StageInRefill,
     s_out: StageInOut,
     mutex: StageInMutex,
     fragbuf: ZBuf,
+    // The next fragment of the message in `fragbuf` if its sender, who has the turn, waits for
+    // room with some fragments sent: no other message may come between them
+    next_fragment: Option<FragmentHeader>,
+    // A sender waits for room
+    awaiting_room: bool,
     batching: bool,
-    // used for stop fragment
+    // used for messages that don't wait for a batch
     batch_config: BatchConfig,
 }
 
+/// What a message does if there is no batch for it.
+enum Wait<'a, 'b> {
+    /// It is dropped at the deadline.
+    UntilDropped(&'a mut Deadline),
+    /// It goes into an extra batch if the peer doesn't keep up. Without any of those left, its
+    /// sender has to wait for room, once it has the turn, and then push it again.
+    ForRoom(&'a mut Turn<'b>),
+}
+
 impl StageIn {
+    /// Returns `false` if there was no batch for the message, see [`Wait`].
     fn push_network_message(
         &mut self,
         msg: NetworkMessageRef,
         priority: Priority,
-        deadline: &mut Deadline,
+        mut wait: Wait<'_, '_>,
     ) -> Result<bool, TransportClosed> {
         // Lock the current serialization batch.
         let mut c_guard = zlock!(self.mutex.current);
         c_guard.notify_pending();
+        let mut start = None;
+        // A droppable message leaves a batch kept for the sender that waits for room
+        let is_yielding = self.awaiting_room && matches!(wait, Wait::UntilDropped(_));
 
         macro_rules! zgetbatch_rets {
             ($($restore_sn:stmt)?) => {
                 loop {
                     match c_guard.batch.take() {
                         Some(batch) => break batch,
-                        None => match self.s_ref.pull() {
+                        None => match self.s_ref.pull(is_yielding) {
                             Some(mut batch) => {
                                 batch.clear();
                                 self.s_out.atomic_backoff.first_write.store(
@@ -316,16 +467,23 @@ impl StageIn {
                             }
                             None => {
                                 // Wait for an available batch until deadline
-                                if !deadline.wait(&self.s_ref)? {
-                                    // Still no available batch.
-                                    // Restore the sequence number and drop the message
-                                    $($restore_sn)?
-                                    tracing::trace!(
-                                        "Zenoh message dropped because it's over the deadline {:?}: {:?}",
-                                        deadline.lazy_deadline.wait_time, msg
-                                    );
-                                    return Ok(false);
+                                let has_waited = match &mut wait {
+                                    Wait::UntilDropped(deadline) => deadline.wait(&self.s_ref)?,
+                                    Wait::ForRoom(_) => self.s_ref.wait_keeping_up(&mut start)?,
+                                };
+                                if has_waited {
+                                    continue;
                                 }
+                                // Still no available batch.
+                                if let Wait::ForRoom(_) = wait {
+                                    if let Some(batch) = self.s_ref.pull_extra() {
+                                        break batch;
+                                    }
+                                }
+                                // Restore the sequence number and give up
+                                $($restore_sn)?
+                                tracing::trace!("No batch available for {:?}", msg);
+                                return Ok(false);
                             }
                         },
                     }
@@ -335,9 +493,10 @@ impl StageIn {
 
         macro_rules! zretok {
             ($batch:expr, $msg:expr) => {{
-                if !self.batching || $msg.is_express() {
+                // Behind extra batches, one for an express message alone would gain it nothing
+                if !self.batching || ($msg.is_express() && !self.s_ref.uses_extra()) {
                     // Move out existing batch
-                    self.s_out.move_batch($batch);
+                    self.s_out.move_batch($batch)?;
                     return Ok(true);
                 } else {
                     let bytes = $batch.len();
@@ -349,66 +508,87 @@ impl StageIn {
             }};
         }
 
-        // Get the current serialization batch.
-        let mut batch = zgetbatch_rets!();
-        // Attempt the serialization on the current batch
-        let e = match batch.encode(msg) {
-            Ok(_) => zretok!(batch, msg),
-            Err(e) => e,
-        };
+        let mut batch;
+        let mut tch;
+        let sn;
+        let mut fragment;
+        if let Some(next) = self.next_fragment {
+            // Go on with the message in the expandable buffer
+            self.next_fragment = None;
+            tch = self.mutex.channel(msg.is_reliable());
+            sn = next.sn;
+            fragment = next;
+        } else {
+            // Get the current serialization batch.
+            batch = zgetbatch_rets!();
+            // Attempt the serialization on the current batch
+            let e = match batch.encode(msg) {
+                Ok(_) => zretok!(batch, msg),
+                Err(e) => e,
+            };
 
-        // Lock the channel. We are the only one that will be writing on it.
-        let mut tch = self.mutex.channel(msg.is_reliable());
+            // Lock the channel. We are the only one that will be writing on it.
+            tch = self.mutex.channel(msg.is_reliable());
 
-        // Retrieve the next SN
-        let sn = tch.sn.get();
+            // Retrieve the next SN
+            sn = tch.sn.get();
 
-        // The Frame
-        let frame = FrameHeader {
-            reliability: msg.reliability,
-            sn,
-            ext_qos: frame::ext::QoSType::new(priority),
-        };
+            // The Frame
+            let frame = FrameHeader {
+                reliability: msg.reliability,
+                sn,
+                ext_qos: frame::ext::QoSType::new(priority),
+            };
 
-        if let BatchError::NewFrame = e {
-            // Attempt a serialization with a new frame
+            if let BatchError::NewFrame = e {
+                // Attempt a serialization with a new frame
+                if batch.encode((msg, &frame)).is_ok() {
+                    zretok!(batch, msg);
+                }
+            }
+
+            if !batch.is_empty() {
+                // Move out existing batch
+                self.s_out.move_batch(batch)?;
+                batch = zgetbatch_rets!(tch.sn.set(sn).unwrap());
+            }
+
+            // Attempt a second serialization on fully empty batch
             if batch.encode((msg, &frame)).is_ok() {
                 zretok!(batch, msg);
             }
+
+            // The second serialization attempt has failed. This means that the message is
+            // too large for the current batch size: we need to fragment.
+            // Reinsert the current batch for fragmentation.
+            c_guard.batch = Some(batch);
+
+            // The sender may have to wait between two fragments, for which it needs the turn
+            if let Wait::ForRoom(turn) = &mut wait {
+                if !turn.try_take() {
+                    tch.sn.set(sn).unwrap();
+                    return Ok(false);
+                }
+            }
+
+            // Take the expandable buffer and serialize the totality of the message
+            self.fragbuf.clear();
+
+            let mut writer = self.fragbuf.writer();
+            let codec = Zenoh080::new();
+            codec.write(&mut writer, msg).unwrap();
+
+            // Fragment the whole message
+            fragment = FragmentHeader {
+                reliability: frame.reliability,
+                more: true,
+                sn,
+                ext_qos: frame.ext_qos,
+                ext_first: Some(fragment::ext::First::new()),
+                ext_drop: None,
+            };
         }
 
-        if !batch.is_empty() {
-            // Move out existing batch
-            self.s_out.move_batch(batch);
-            batch = zgetbatch_rets!(tch.sn.set(sn).unwrap());
-        }
-
-        // Attempt a second serialization on fully empty batch
-        if batch.encode((msg, &frame)).is_ok() {
-            zretok!(batch, msg);
-        }
-
-        // The second serialization attempt has failed. This means that the message is
-        // too large for the current batch size: we need to fragment.
-        // Reinsert the current batch for fragmentation.
-        c_guard.batch = Some(batch);
-
-        // Take the expandable buffer and serialize the totality of the message
-        self.fragbuf.clear();
-
-        let mut writer = self.fragbuf.writer();
-        let codec = Zenoh080::new();
-        codec.write(&mut writer, msg).unwrap();
-
-        // Fragment the whole message
-        let mut fragment = FragmentHeader {
-            reliability: frame.reliability,
-            more: true,
-            sn,
-            ext_qos: frame.ext_qos,
-            ext_first: Some(fragment::ext::First::new()),
-            ext_drop: None,
-        };
         let mut reader = self.fragbuf.reader();
         while reader.can_read() {
             // Get the current serialization batch
@@ -416,13 +596,19 @@ impl StageIn {
                 // If no fragment has been sent, the sequence number is just reset
                 if fragment.ext_first.is_some() {
                     tch.sn.set(sn).unwrap()
+                // The sender goes on from here once there is room
+                } else if let Wait::ForRoom(_) = wait {
+                    let mut rest = ZBuf::empty();
+                    let _ = reader.read_zslices(reader.remaining(), |s| rest.push_zslice(s));
+                    self.fragbuf = rest;
+                    self.next_fragment = Some(fragment);
                 // Otherwise, an ephemeral batch is created to send the stop fragment
                 } else {
                     let mut batch = Box::new(WBatch::new_ephemeral(self.batch_config));
                     self.fragbuf.clear();
                     fragment.ext_drop = Some(fragment::ext::Drop::new());
                     let _ = batch.encode((&mut self.fragbuf.reader(), &mut fragment));
-                    self.s_out.move_batch(batch);
+                    self.s_out.move_batch(batch)?;
                 }
             });
 
@@ -433,7 +619,7 @@ impl StageIn {
                     fragment.sn = tch.sn.get();
                     fragment.ext_first = None;
                     // Move the serialization batch into the OUT pipeline
-                    self.s_out.move_batch(batch);
+                    self.s_out.move_batch(batch)?;
                 }
                 Err(_) => {
                     // Restore the sequence number
@@ -449,7 +635,9 @@ impl StageIn {
             }
 
             // adopt deadline for the next fragment
-            deadline.on_next_fragment();
+            if let Wait::UntilDropped(deadline) = &mut wait {
+                deadline.on_next_fragment();
+            }
         }
 
         // Clean the fragbuf
@@ -469,7 +657,7 @@ impl StageIn {
                 loop {
                     match c_guard.batch.take() {
                         Some(batch) => break batch,
-                        None => match self.s_ref.pull() {
+                        None => match self.s_ref.pull(false) {
                             Some(mut batch) => {
                                 batch.clear();
                                 self.s_out.atomic_backoff.first_write.store(
@@ -478,11 +666,8 @@ impl StageIn {
                                 );
                                 break batch;
                             }
-                            None => {
-                                if !self.s_ref.wait() {
-                                    return false;
-                                }
-                            }
+                            // Transport messages are few and small: they don't wait for the peer
+                            None => break Box::new(WBatch::new_ephemeral(self.batch_config)),
                         },
                     }
                 }
@@ -493,8 +678,7 @@ impl StageIn {
             ($batch:expr) => {{
                 if !self.batching {
                     // Move out existing batch
-                    self.s_out.move_batch($batch);
-                    return true;
+                    return self.s_out.move_batch($batch).is_ok();
                 } else {
                     let bytes = $batch.len();
                     c_guard.batch = Some($batch);
@@ -512,7 +696,9 @@ impl StageIn {
             Ok(_) => zretok!(batch),
             Err(_) => {
                 if !batch.is_empty() {
-                    self.s_out.move_batch(batch);
+                    if self.s_out.move_batch(batch).is_err() {
+                        return false;
+                    }
                     batch = zgetbatch_rets!();
                 }
             }
@@ -553,7 +739,7 @@ impl Backoff {
 
 // Inner structure to link the final stage with the initial stage of the pipeline
 struct StageOutIn {
-    s_out_r: RingBufferReader<BoxedWBatch, RBLEN>,
+    s_out_r: RingBufferReader<BoxedWBatch, RBLEN_OUT>,
     current: Arc<Mutex<Current>>,
     backoff: Backoff,
 }
@@ -609,7 +795,7 @@ impl StageOutIn {
 
                 // An incomplete (non-empty) batch may be available in the state IN pipeline.
                 g.reset_pending();
-                match g.batch.take() {
+                match g.take_batch() {
                     Some(batch) => {
                         return Pull::Some(batch);
                     }
@@ -631,12 +817,48 @@ impl StageOutIn {
 struct StageOutRefill {
     n_ref_w: Notifier,
     s_ref_w: RingBufferWriter<BoxedWBatch, RBLEN>,
+    counts: Arc<BatchCounts>,
+    // One for each queue: notifies the sender that waits for room without the lock of the `StageIn`
+    n_room_w: Arc<[Notifier]>,
+    // The index of the queue
+    idx: usize,
+    // Whether the last extra batch that came back was freed
+    was_freed: bool,
+    // How many came back while a sender waited, since the last one kept for it, see `MAX_PASSED`
+    passed: u8,
+    writing: Arc<Writing>,
+    status: Arc<TransmissionPipelineStatus>,
 }
 
 impl StageOutRefill {
     fn refill(&mut self, batch: BoxedWBatch) {
-        assert!(self.s_ref_w.push(batch).is_none());
-        let _ = self.n_ref_w.notify();
+        // While the peer is behind, one is left for whoever comes next, as droppable messages have
+        // no other batches to go to. Without a sender of others, it is only every other one, so that
+        // droppable messages don't keep the extra batches in use.
+        self.was_freed = self.counts.extra.load(Ordering::Relaxed) > 0
+            && (self.counts.refilled.load(Ordering::Relaxed) > 0
+                || self.writing.keeps_up(self.status.waits.wait_before_drop)
+                || !(self.was_freed || self.status.is_waiting(self.idx)));
+        if self.was_freed {
+            self.counts.extra.fetch_sub(1, Ordering::Relaxed);
+            self.status.release_extra(batch.config.mtu as usize);
+            // There is room for a sender of any priority now
+            for n_room_w in self.n_room_w.iter() {
+                let _ = n_room_w.notify();
+            }
+        } else {
+            if self.status.is_waiting(self.idx) {
+                self.passed += 1;
+                if self.passed == MAX_PASSED {
+                    self.passed = 0;
+                    self.counts.is_reserved.store(true, Ordering::Relaxed);
+                }
+            }
+            self.counts.refilled.fetch_add(1, Ordering::Relaxed);
+            assert!(self.s_ref_w.push(batch).is_none());
+            let _ = self.n_ref_w.notify();
+            let _ = self.n_room_w[self.idx].notify();
+        }
     }
 }
 
@@ -644,6 +866,23 @@ struct StageOut {
     s_in: StageOutIn,
     s_ref: StageOutRefill,
     n_out_r: Waiter,
+    writing: Arc<Writing>,
+    // How many batches of higher priorities were sent before what is pending here, while a sender
+    // waited for one of this priority or a lower one, see `MAX_PASSED`
+    passed: u8,
+}
+
+impl Drop for StageOut {
+    fn drop(&mut self) {
+        let StageOutRefill {
+            status,
+            n_room_w,
+            idx,
+            ..
+        } = &self.s_ref;
+        status.set_gone(*idx);
+        let _ = n_room_w[*idx].notify();
+    }
 }
 
 impl StageOut {
@@ -664,7 +903,7 @@ impl StageOut {
             batches.push(batch);
         }
         // Take the current batch
-        if let Some(batch) = guard.batch.take() {
+        if let Some(batch) = guard.take_batch() {
             batches.push(batch);
         }
         batches
@@ -696,6 +935,9 @@ impl TransmissionPipeline {
             disabled: AtomicBool::new(false),
             congested: AtomicU8::new(0),
             pending: AtomicU8::new(0),
+            waiting: AtomicU8::new(0),
+            gone: AtomicU8::new(0),
+            extra: AtomicUsize::new(0),
             waits: Waits {
                 wait_before_drop: config.wait_before_drop,
                 max_wait_before_drop_fragments: config.max_wait_before_drop_fragments,
@@ -704,6 +946,7 @@ impl TransmissionPipeline {
         });
 
         let mut stage_in = vec![];
+        let mut senders = vec![];
         let mut stage_out = vec![];
 
         let default_queue_size = [config.queue_size[Priority::DEFAULT as usize]];
@@ -716,8 +959,12 @@ impl TransmissionPipeline {
         // Create the channel for notifying that new batches are in the out ring buffer
         // This is a MPSC channel
         let (n_out_w, n_out_r) = event::new();
+        let writing = Arc::new(Writing::default());
+        // Create the channels for notifying the sender of each priority that waits for room
+        let (n_room_w, n_room_r): (Vec<_>, Vec<_>) = priority.iter().map(|_| event::new()).unzip();
+        let n_room_w: Arc<[Notifier]> = n_room_w.into();
 
-        for (prio, num) in size_iter.enumerate() {
+        for ((prio, num), n_room_r) in size_iter.enumerate().zip(n_room_r) {
             assert!(*num != 0 && *num <= RBLEN);
 
             // Create the refill ring buffer
@@ -732,6 +979,8 @@ impl TransmissionPipeline {
                     assert!(s_ref_w.push(batch).is_none());
                 }
             }
+            let counts = Arc::new(BatchCounts::default());
+            counts.refilled.store(batch_allocs, Ordering::Relaxed);
             // Create the channel for notifying that new batches are in the refill ring buffer
             // This is a SPSC channel
             let (n_ref_w, n_ref_r) = event::new();
@@ -741,10 +990,20 @@ impl TransmissionPipeline {
             } else {
                 (n_out_w.clone(), n_out_r.clone())
             };
+            let writing = if link_supports_priority {
+                Arc::new(Writing::default())
+            } else {
+                writing.clone()
+            };
+            senders.push(Senders {
+                turn: Mutex::new(()),
+                n_room_r,
+                writing: writing.clone(),
+            });
 
             // Create the refill ring buffer
             // This is a SPSC ring buffer
-            let (s_out_w, s_out_r) = RingBuffer::<BoxedWBatch, RBLEN>::init();
+            let (s_out_w, s_out_r) = RingBuffer::<BoxedWBatch, RBLEN_OUT>::init();
             let current = Arc::new(Mutex::new(Current {
                 batch: None,
                 status: status.clone(),
@@ -764,17 +1023,24 @@ impl TransmissionPipeline {
                     s_ref_r,
                     batch_config: (*num, config.batch),
                     batch_allocs,
+                    counts: counts.clone(),
+                    writing: writing.clone(),
+                    status: status.clone(),
+                    idx: prio,
                 },
                 s_out: StageInOut {
                     n_out_w: n_out_w.clone(),
                     s_out_w,
                     atomic_backoff: bytes.clone(),
+                    status: status.clone(),
                 },
                 mutex: StageInMutex {
                     current: current.clone(),
                     priority: priority[prio].clone(),
                 },
                 fragbuf: ZBuf::empty(),
+                next_fragment: None,
+                awaiting_room: false,
                 batching: config.batching_enabled,
                 batch_config: config.batch,
             }));
@@ -786,13 +1052,26 @@ impl TransmissionPipeline {
                     current,
                     backoff: Backoff::new(config.batching_time_limit, bytes),
                 },
-                s_ref: StageOutRefill { n_ref_w, s_ref_w },
+                s_ref: StageOutRefill {
+                    n_ref_w,
+                    s_ref_w,
+                    counts,
+                    n_room_w: n_room_w.clone(),
+                    idx: prio,
+                    was_freed: false,
+                    passed: 0,
+                    writing: writing.clone(),
+                    status: status.clone(),
+                },
                 n_out_r,
+                writing,
+                passed: 0,
             });
         }
 
         let producer = TransmissionPipelineProducer {
             stage_in: stage_in.into_boxed_slice().into(),
+            senders: senders.into(),
             status: status.clone(),
         };
         let consumer = TransmissionPipelineConsumer {
@@ -812,6 +1091,13 @@ struct TransmissionPipelineStatus {
     congested: AtomicU8,
     // Bitflags to indicate the given priority queue has messages waiting to be sent
     pending: AtomicU8,
+    // Bitflags to indicate that the sender of a non droppable message waits for a batch of the given
+    // priority queue
+    waiting: AtomicU8,
+    // Bitflags to indicate that nothing takes the batches of the given priority queue anymore
+    gone: AtomicU8,
+    // The bytes of the batches in use beyond the queue sizes, see [`EXTRA_BATCHES_SIZE`]
+    extra: AtomicUsize,
     // wait parameters
     // Note: this is placed here to optimize TransmissionPipelineProducer memory layout and improve performance
     waits: Waits,
@@ -849,6 +1135,47 @@ impl TransmissionPipelineStatus {
         }
         Some(Priority::try_from(prio as u8).unwrap())
     }
+
+    fn set_waiting(&self, idx: usize, status: bool) {
+        let prioflag = 1 << idx as u8;
+        if status {
+            self.waiting.fetch_or(prioflag, Ordering::Relaxed);
+        } else {
+            self.waiting.fetch_and(!prioflag, Ordering::Relaxed);
+        }
+    }
+
+    fn is_waiting(&self, idx: usize) -> bool {
+        let prioflag = 1 << idx as u8;
+        self.waiting.load(Ordering::Relaxed) & prioflag != 0
+    }
+
+    fn is_pending(&self, idx: usize) -> bool {
+        let prioflag = 1 << idx as u8;
+        self.pending.load(Ordering::Relaxed) & prioflag != 0
+    }
+
+    fn set_gone(&self, idx: usize) {
+        self.gone.fetch_or(1 << idx as u8, Ordering::Relaxed);
+    }
+
+    fn is_gone(&self, idx: usize) -> bool {
+        let prioflag = 1 << idx as u8;
+        self.gone.load(Ordering::Relaxed) & prioflag != 0
+    }
+
+    fn reserve_extra(&self, size: usize) -> bool {
+        let is_reserved =
+            self.extra.fetch_add(size, Ordering::Relaxed) + size <= EXTRA_BATCHES_SIZE;
+        if !is_reserved {
+            self.release_extra(size);
+        }
+        is_reserved
+    }
+
+    fn release_extra(&self, size: usize) {
+        self.extra.fetch_sub(size, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone)]
@@ -859,10 +1186,20 @@ struct Waits {
     wait_before_close: Duration,
 }
 
+/// Where the senders of one priority wait for room, without its [`StageIn`] lock.
+struct Senders {
+    // See [`Turn`]
+    turn: Mutex<()>,
+    n_room_r: Waiter,
+    writing: Arc<Writing>,
+}
+
 #[derive(Clone)]
 pub(crate) struct TransmissionPipelineProducer {
-    // Each priority queue has its own Mutex
+    // Each priority queue has its own Mutex. Whoever holds it only waits for a peer that keeps up,
+    // see `wait_before_drop`.
     stage_in: Arc<[Mutex<StageIn>]>,
+    senders: Arc<[Senders]>,
     status: Arc<TransmissionPipelineStatus>,
 }
 
@@ -887,34 +1224,34 @@ impl TransmissionPipelineProducer {
             (0, Priority::DEFAULT)
         };
 
-        // If message is droppable, compute a deadline after which the sample could be dropped
-        let (wait_time, max_wait_time) = if msg.is_droppable() {
-            // Checked if we are blocked on the priority queue and we drop directly the message
-            if self.status.is_congested(idx) {
-                return Ok(false);
-            }
-            (
-                self.status.waits.wait_before_drop,
-                Some(self.status.waits.max_wait_before_drop_fragments),
-            )
-        } else {
-            (self.status.waits.wait_before_close, None)
-        };
-        let mut deadline = Deadline::new(wait_time, max_wait_time);
+        if !msg.is_droppable() {
+            return self.push_non_droppable(msg, idx, priority);
+        }
+
+        // Checked if we are blocked on the priority queue and we drop directly the message
+        if self.status.is_congested(idx) {
+            return Ok(false);
+        }
+        // Compute a deadline after which the sample could be dropped
+        let mut deadline = Deadline::new(
+            self.status.waits.wait_before_drop,
+            Some(self.status.waits.max_wait_before_drop_fragments),
+        );
         // Lock the channel. We are the only one that will be writing on it.
         let mut queue = zlock!(self.stage_in[idx]);
         // Check again for congestion in case it happens when blocking on the mutex.
-        if msg.is_droppable() && self.status.is_congested(idx) {
+        if self.status.is_congested(idx) || queue.next_fragment.is_some() {
             return Ok(false);
         }
-        let mut sent = queue.push_network_message(msg, priority, &mut deadline)?;
+        let mut sent =
+            queue.push_network_message(msg, priority, Wait::UntilDropped(&mut deadline))?;
         // If the message cannot be sent, mark the pipeline as congested.
         if !sent {
             self.status.set_congested(idx, true);
             // During the time between deadline wakeup and setting the congested flag,
             // all batches could have been refilled (especially if there is a single one),
             // so try again with the same already expired deadline.
-            sent = queue.push_network_message(msg, priority, &mut deadline)?;
+            sent = queue.push_network_message(msg, priority, Wait::UntilDropped(&mut deadline))?;
             // If the message is sent in the end, reset the status.
             // Setting the status to `true` is only done with the stage_in mutex acquired,
             // so it is not possible that further messages see the congestion flag set
@@ -932,6 +1269,79 @@ impl TransmissionPipelineProducer {
         Ok(sent)
     }
 
+    /// Pushes a message that must not be dropped. Waits for the peer only once the link's extra
+    /// batches are used up, and returns `false` if the peer took nothing for `wait_before_close`.
+    fn push_non_droppable(
+        &self,
+        msg: NetworkMessageRef,
+        idx: usize,
+        priority: Priority,
+    ) -> Result<bool, TransportClosed> {
+        let mut turn = Turn {
+            mutex: &self.senders[idx].turn,
+            guard: None,
+        };
+        let res = loop {
+            let mut queue = zlock!(self.stage_in[idx]);
+            // The pipeline may have been disabled while this thread waited for the lock
+            if self.status.is_disabled() {
+                break Err(TransportClosed);
+            }
+            if turn.is_held() || !queue.awaiting_room {
+                match queue.push_network_message(msg, priority, Wait::ForRoom(&mut turn)) {
+                    Ok(false) => {}
+                    res => {
+                        drop(queue);
+                        break res;
+                    }
+                }
+            }
+            queue.awaiting_room |= turn.is_held();
+            drop(queue);
+
+            if !turn.is_held() {
+                turn.wait();
+                continue;
+            }
+            match self.wait_for_room(idx) {
+                Ok(true) => {}
+                res => break res,
+            }
+        };
+        if turn.is_held() {
+            let mut queue = zlock!(self.stage_in[idx]);
+            queue.awaiting_room = false;
+            queue.next_fragment = None;
+        }
+        res
+    }
+
+    /// Waits until the peer took something, with the turn but without the [`StageIn`] lock.
+    /// Returns `false` once it took nothing for `wait_before_close`, whenever the wait began.
+    fn wait_for_room(&self, idx: usize) -> Result<bool, TransportClosed> {
+        let senders = &self.senders[idx];
+        let start = Instant::now();
+        let unresponsive_at =
+            || senders.writing.since().unwrap_or(start) + self.status.waits.wait_before_close;
+        loop {
+            if self.status.is_gone(idx) {
+                return Err(TransportClosed);
+            }
+            let deadline = unresponsive_at();
+            self.status.set_waiting(idx, true);
+            let has_room = senders.n_room_r.wait_deadline(deadline);
+            self.status.set_waiting(idx, false);
+            match has_room {
+                Ok(()) => return Ok(true),
+                Err(WaitDeadlineError::WaitError) => return Err(TransportClosed),
+                // The peer may have taken batches of other priorities meanwhile, but no more than
+                // `MAX_PASSED` for each queue with a sender that waits
+                Err(WaitDeadlineError::Deadline) if unresponsive_at() > deadline => {}
+                Err(WaitDeadlineError::Deadline) => return Ok(false),
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn push_transport_message(&self, msg: TransportMessage, priority: Priority) -> bool {
         // If the queue is not QoS, it means that we only have one priority with index 0.
@@ -947,13 +1357,11 @@ impl TransmissionPipelineProducer {
 
     /// Marks the pipeline as disabled without acquiring the `stage_in` locks.
     ///
-    /// Contrary to [`Self::disable`], this method can safely be called while another
-    /// thread is blocked pushing a message on this pipeline (such a thread holds the
-    /// `stage_in` lock until its deadline expires). New network message pushes fail
-    /// fast with [`TransportClosed`]. This does not cancel an in-flight link write;
-    /// the caller must arrange teardown to stop a stalled consumer task.
-    pub(crate) fn mark_disabled(&self) {
-        self.status.set_disabled(true);
+    /// Returns whether it was enabled until now. New network message pushes, and those waiting
+    /// for a lock, fail fast with [`TransportClosed`]. This does not cancel an in-flight link
+    /// write; the caller must arrange teardown to stop a stalled consumer task.
+    pub(crate) fn mark_disabled(&self) -> bool {
+        !self.status.disabled.swap(true, Ordering::Relaxed)
     }
 
     pub(crate) fn disable(&self) {
@@ -983,12 +1391,18 @@ pub(crate) trait PipelineConsumer {
     fn status(&self) -> &TransmissionPipelineStatus;
     fn stage_pull(&mut self) -> Result<(BoxedWBatch, Priority), Option<MicroSeconds>>;
     fn n_out_r(&self) -> &Waiter;
+    #[allow(private_interfaces)]
+    fn writing(&self) -> &Writing;
     async fn pull(&mut self) -> Option<(BoxedWBatch, Priority)> {
         while !self.status().is_disabled() {
             let backoff = match self.stage_pull() {
-                Ok(res) => return Some(res),
+                Ok(res) => {
+                    self.writing().set(Some(Instant::now()));
+                    return Some(res);
+                }
                 Err(b) => b,
             };
+            self.writing().set(None);
             // In case of writing many small messages, `recv_async()` will most likely return immediately.
             // While trying to pull from the queue, the stage_in `lock()` will most likely taken, leading to
             // a spinning behaviour while attempting to take the lock. Yield the current task to avoid
@@ -1033,12 +1447,19 @@ impl PipelineConsumer for TransmissionPipelineConsumer {
     }
 
     fn stage_pull(&mut self) -> Result<(BoxedWBatch, Priority), Option<MicroSeconds>> {
+        // Nothing passes priority Control. That it is pending is not enough to know: it also is after
+        // its last batch was pulled, until it is found empty.
+        while self.status.get_pending() == Some(Priority::Control) {
+            if let Some(res) = self.pull_from(Priority::Control) {
+                return res;
+            }
+        }
+        if let Some(res) = self.pull_passed() {
+            return Ok(res);
+        }
         while let Some(prio) = self.status.get_pending() {
-            let queue = &mut self.stage_out[prio as usize];
-            match queue.try_pull() {
-                Pull::Some(batch) => return Ok((batch, prio)),
-                Pull::Backoff(deadline) => return Err(Some(deadline)),
-                Pull::None => {}
+            if let Some(res) = self.pull_from(prio) {
+                return res;
             }
         }
         Err(None)
@@ -1046,6 +1467,12 @@ impl PipelineConsumer for TransmissionPipelineConsumer {
 
     fn n_out_r(&self) -> &Waiter {
         self.n_out_r.as_ref().unwrap()
+    }
+
+    #[allow(private_interfaces)]
+    fn writing(&self) -> &Writing {
+        // The same for all priorities
+        &self.stage_out[0].writing
     }
 
     fn refill(&mut self, batch: BoxedWBatch, priority: Priority) {
@@ -1080,6 +1507,57 @@ impl PipelineConsumer for TransmissionPipelineConsumer {
 }
 
 impl TransmissionPipelineConsumer {
+    /// Pulls from the queue of `prio`. Returns `None` if it is empty.
+    fn pull_from(
+        &mut self,
+        prio: Priority,
+    ) -> Option<Result<(BoxedWBatch, Priority), Option<MicroSeconds>>> {
+        match self.stage_out[prio as usize].try_pull() {
+            Pull::Some(batch) => {
+                self.count_passed(prio as usize);
+                Some(Ok((batch, prio)))
+            }
+            Pull::Backoff(deadline) => Some(Err(Some(deadline))),
+            Pull::None => None,
+        }
+    }
+
+    /// Pulls from the first queue that `MAX_PASSED` batches of higher priorities passed, see
+    /// [`Self::count_passed`]. To be called when nothing of priority Control is pending.
+    fn pull_passed(&mut self) -> Option<(BoxedWBatch, Priority)> {
+        if self.status.waiting.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let mut queues = self.stage_out.iter();
+        let idx = queues.position(|queue| queue.passed >= MAX_PASSED)?;
+        match self.stage_out[idx].try_pull() {
+            Pull::Some(batch) => {
+                self.count_passed(idx);
+                Some((batch, Priority::try_from(idx as u8).unwrap()))
+            }
+            Pull::None => {
+                self.stage_out[idx].passed = 0;
+                None
+            }
+            Pull::Backoff(_) => None,
+        }
+    }
+
+    /// Counts a batch of the queue `idx` for those of lower priorities that have a sender waiting,
+    /// or messages pending above one that has: the latter must not get its turn before them.
+    fn count_passed(&mut self, idx: usize) {
+        self.stage_out[idx].passed = 0;
+        let waiting = self.status.waiting.load(Ordering::Relaxed);
+        if waiting == 0 {
+            return;
+        }
+        for (lower, queue) in self.stage_out.iter_mut().enumerate().skip(idx + 1) {
+            if waiting >> lower != 0 && self.status.is_pending(lower) {
+                queue.passed = queue.passed.saturating_add(1);
+            }
+        }
+    }
+
     pub(crate) fn split(self) -> Vec<SplitTransmissionPipelineConsumer> {
         assert!(self.n_out_r.is_none());
         self.stage_out
@@ -1125,6 +1603,11 @@ impl PipelineConsumer for SplitTransmissionPipelineConsumer {
         &self.stage_out.n_out_r
     }
 
+    #[allow(private_interfaces)]
+    fn writing(&self) -> &Writing {
+        &self.stage_out.writing
+    }
+
     fn refill(&mut self, batch: BoxedWBatch, priority: Priority) {
         if !batch.is_ephemeral() {
             debug_assert_eq!(self.priority, priority);
@@ -1139,6 +1622,9 @@ impl PipelineConsumer for SplitTransmissionPipelineConsumer {
         batches.into_iter().map(|b| (b, self.priority)).collect()
     }
 }
+
+#[cfg(test)]
+mod slow_peer_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1345,8 +1831,8 @@ mod tests {
                 ..Push::from(vec![0_u8; payload_size])
             });
 
-            // The last push should block since there shouldn't any more batches
-            // available for serialization.
+            // The last push should wait for a batch of the queue and then use an extra one,
+            // since there shouldn't any more batches available for serialization.
             let num_msg = 1 + CONFIG_STREAMED.queue_size[0];
             for i in 0..num_msg {
                 println!(

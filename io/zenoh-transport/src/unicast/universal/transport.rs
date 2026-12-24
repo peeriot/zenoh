@@ -23,7 +23,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures::FutureExt;
+use futures::{future::join_all, FutureExt};
 use tokio::sync::{watch, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use zenoh_core::{zasynclock, zcondfeat, zread, zwrite};
 use zenoh_link::Link;
@@ -249,11 +249,16 @@ impl TransportUnicastUniversal {
         *status_guard = TransportStatus::Closed;
         let callback = self.callback.close();
 
-        // Close all the links
-        let mut links = zwrite!(self.links).take();
-        for l in links.drain(..) {
-            let _ = l.close().await;
-        }
+        // Close all the links, at once: each may take a while to send what is left. An associated link
+        // only follows its main one, as they share a connection, which either of them closes.
+        let links = zwrite!(self.links).take();
+        join_all(links.into_iter().map(|(link, associated_link)| async {
+            let _ = link.close().await;
+            if let Some(associated_link) = associated_link {
+                let _ = associated_link.close().await;
+            }
+        }))
+        .await;
 
         // Notify the callback that we have closed the transport. It can block (the routing layer
         // waits for its tasks), so not on this task's runtime: its one worker thread serves every
@@ -683,12 +688,23 @@ impl TransportLinks {
         ))
     }
 
-    fn take(&mut self) -> Vec<TransportLinkUnicastUniversal> {
-        std::mem::take(&mut self.inner)
-            .into_vec()
-            .into_iter()
-            .map(TransportLinkMarker::into_inner)
-            .collect()
+    /// Takes all the links, each with its associated one.
+    fn take(
+        &mut self,
+    ) -> Vec<(
+        TransportLinkUnicastUniversal,
+        Option<TransportLinkUnicastUniversal>,
+    )> {
+        let mut links: Vec<(_, Option<_>)> = vec![];
+        for link in std::mem::take(&mut self.inner).into_vec() {
+            match (link, links.last_mut()) {
+                (TransportLinkMarker::AssociatedLink(l), Some((_, associated))) => {
+                    *associated = Some(l)
+                }
+                (link, _) => links.push((link.into_inner(), None)),
+            }
+        }
+        links
     }
 
     fn nb_links_multilink(&self, direction: TransportLinkUnicastDirection) -> usize {

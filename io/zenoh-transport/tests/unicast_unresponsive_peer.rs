@@ -187,6 +187,7 @@ async fn unresponsive_peer(qos: bool, priority: Priority) {
         .unwrap());
 
     // Make the peer unresponsive
+    let stalled_at = Instant::now();
     stalled.store(true, Ordering::Relaxed);
 
     // Push non droppable messages from a dedicated thread until one of them
@@ -218,14 +219,14 @@ async fn unresponsive_peer(qos: bool, priority: Priority) {
     // Wait for the first push that failed after blocking for wait_before_close
     let push_deadline = Instant::now() + TIMEOUT;
     loop {
-        let (elapsed, res) = rx
+        let (_, res) = rx
             .recv_timeout(push_deadline.saturating_duration_since(Instant::now()))
             .expect("the pusher thread stopped without any push failing: the peer did not stall?");
         match res {
             Ok(true) => continue,
             Ok(false) => {
-                // The failing push must have blocked for about wait_before_close
-                assert!(elapsed >= WAIT_BEFORE_CLOSE);
+                // The peer must have had wait_before_close to take something
+                assert!(stalled_at.elapsed() >= WAIT_BEFORE_CLOSE);
                 break;
             }
             Err(e) => panic!("push failed with an error before the transport was closed: {e}"),

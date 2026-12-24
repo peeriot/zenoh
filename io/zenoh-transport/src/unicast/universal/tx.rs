@@ -76,10 +76,6 @@ impl TransportUnicastUniversal {
         #[cfg(feature = "stats")] stats: zenoh_stats::LinkStats,
     ) {
         if !pushed && !msg.is_droppable() {
-            tracing::error!(
-                "Unable to push non droppable network message to {}. Closing transport!",
-                self.config.zid
-            );
             // Synchronously mark the transmission pipelines of this transport as disabled
             // so that any subsequent push to this unresponsive transport fails fast with
             // `TransportClosed` instead of blocking for another `wait_before_close` period.
@@ -91,24 +87,28 @@ impl TransportUnicastUniversal {
             // run, leaving the whole session deadlocked
             // (see https://github.com/eclipse-zenoh/zenoh/issues/1876 and
             // https://github.com/eclipse-zenoh/zenoh/issues/2581).
+            let mut is_first = false;
             {
                 let transport_links = self
                     .links
                     .read()
                     .expect("reading `TransportUnicastUniversal::links` should not fail");
                 for tl in transport_links.get_links().iter() {
-                    tl.pipeline.mark_disabled();
+                    is_first |= tl.pipeline.mark_disabled();
                 }
             }
-            zenoh_runtime::ZRuntime::RX.spawn({
-                let transport = self.clone();
-                async move {
-                    // Do not enqueue a Close frame on an unresponsive pipeline:
-                    // push_transport_message can wait indefinitely for a free batch,
-                    // preventing teardown from cancelling the stalled TX task.
-                    transport.delete().await;
-                }
-            });
+            // Several senders may have waited for the peer
+            if is_first {
+                tracing::error!(
+                    "Unable to push non droppable network message to {}. Closing transport!",
+                    self.config.zid
+                );
+                zenoh_runtime::ZRuntime::RX.spawn({
+                    let transport = self.clone();
+                    // No Close frame: the peer takes nothing
+                    async move { transport.delete().await }
+                });
+            }
         }
         #[cfg(feature = "stats")]
         if pushed {

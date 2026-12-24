@@ -24,7 +24,8 @@
 ))]
 use std::fmt::Debug;
 use std::{
-    future::poll_fn,
+    future::{poll_fn, Future},
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
@@ -33,7 +34,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures::{future::select_all, task::AtomicWaker};
+use futures::{
+    future::{join_all, select_all},
+    task::AtomicWaker,
+};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zenoh_buffers::ZSlice;
@@ -90,6 +94,10 @@ use crate::{
     },
     unicast::link::{TransportLinkUnicast, TransportLinkUnicastRx, TransportLinkUnicastTx},
 };
+
+/// How long a link that is being closed may take to send what is left. A session that closes waits
+/// 10 s for all it has to do.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone)]
 pub(super) struct TransportLinkUnicastUniversal {
@@ -279,7 +287,7 @@ async fn tx_task(
 ) -> ZResult<()> {
     let keep_alive_tracker = TimeoutTracker::new(keep_alive);
     if link.inner.link.supports_priorities() {
-        let (res, _, _) = select_all(pipeline.split().into_iter().map(|pipeline| {
+        let (res, _, others) = select_all(pipeline.split().into_iter().map(|pipeline| {
             let mut link = link.clone();
             let cancellation_token = cancellation_token.clone();
             let keep_alive_tracker = keep_alive_tracker.clone();
@@ -300,6 +308,10 @@ async fn tx_task(
         }))
         .await;
         res.unwrap()?;
+        // The link is being closed: the other priorities may still have batches to flush
+        for res in join_all(others).await {
+            res.unwrap()?;
+        }
     } else {
         write_loop(
             None,
@@ -315,6 +327,26 @@ async fn tx_task(
     Ok(())
 }
 
+/// Completes `write` even if the link gets closed meanwhile: cut off halfway, it would leave the
+/// peer unable to read what is flushed after it. From then on it may take `batch_timeout`, like
+/// each batch flushed, and `flush_by` is set.
+async fn complete_write<T>(
+    write: impl Future<Output = ZResult<T>>,
+    closed: Pin<&mut impl Future<Output = ()>>,
+    flush_by: &mut Option<Instant>,
+    batch_timeout: Duration,
+) -> ZResult<T> {
+    tokio::pin!(write);
+    tokio::select! {
+        biased;
+        res = &mut write => res,
+        _ = closed => {
+            *flush_by = Some(Instant::now() + FLUSH_TIMEOUT);
+            tokio::time::timeout(batch_timeout, write).await?
+        }
+    }
+}
+
 async fn write_loop(
     write_priority: Option<Priority>,
     mut pipeline: impl PipelineConsumer,
@@ -323,64 +355,62 @@ async fn write_loop(
     cancellation_token: CancellationToken,
     #[cfg(feature = "stats")] stats: zenoh_stats::LinkStats,
 ) -> ZResult<()> {
-    let task = async {
-        loop {
-            tokio::select! {
-                pull = pipeline.pull() => {
-                    let Some((mut batch, priority)) = pull else {
-                        // The queue has been disabled: break the tx loop, drain the queue, and exit
-                        break
-                    };
-                    debug_assert!(write_priority.is_none() || write_priority == Some(priority));
-                    link.send_batch(&mut batch, write_priority).await?;
-                    // inform the latest message tracker that a message has been sent
-                    keep_alive_tracker.reset();
+    let cancelled = cancellation_token.cancelled();
+    tokio::pin!(cancelled);
+    let batch_timeout = keep_alive_tracker.timeout();
+    let mut flush_by = None;
+    loop {
+        tokio::select! {
+            // Once closed, no more batches are pulled: what is left is flushed below
+            biased;
+            _ = &mut cancelled => break,
+            pull = pipeline.pull() => {
+                let Some((mut batch, priority)) = pull else {
+                    // The queue has been disabled: break the tx loop, drain the queue, and exit
+                    break
+                };
+                debug_assert!(write_priority.is_none() || write_priority == Some(priority));
+                let write = link.send_batch(&mut batch, write_priority);
+                complete_write(write, cancelled.as_mut(), &mut flush_by, batch_timeout).await?;
+                // inform the latest message tracker that a message has been sent
+                keep_alive_tracker.reset();
 
-                    #[cfg(feature = "stats")]
-                    {
-                        stats.inc_bytes(zenoh_stats::Tx, batch.len() as u64);
-                        stats.inc_transport_message(zenoh_stats::Tx, batch.stats.t_msgs as u64);
-                    }
+                #[cfg(feature = "stats")]
+                {
+                    stats.inc_bytes(zenoh_stats::Tx, batch.len() as u64);
+                    stats.inc_transport_message(zenoh_stats::Tx, batch.stats.t_msgs as u64);
+                }
 
-                    // Reinsert the batch into the queue
-                    pipeline.refill(batch, priority);
-                },
-                _ = keep_alive_tracker.wait_if(write_priority.unwrap_or(Priority::Control) == Priority::Control) => {
-                    // A timeout occurred, no control/data messages have been sent during
-                    // the keep_alive period, we need to send a KeepAlive message
-                    let message: TransportMessage = KeepAlive.into();
+                // Reinsert the batch into the queue
+                pipeline.refill(batch, priority);
+            },
+            _ = keep_alive_tracker.wait_if(write_priority.unwrap_or(Priority::Control) == Priority::Control) => {
+                // A timeout occurred, no control/data messages have been sent during
+                // the keep_alive period, we need to send a KeepAlive message
+                let message: TransportMessage = KeepAlive.into();
 
-                    #[allow(unused_variables)] // Used when stats feature is enabled
-                    let n = link.send(&message, Some(Priority::Control)).await?;
+                let write = link.send(&message, Some(Priority::Control));
+                #[allow(unused_variables)] // Used when stats feature is enabled
+                let n =
+                    complete_write(write, cancelled.as_mut(), &mut flush_by, batch_timeout).await?;
 
-                    #[cfg(feature = "stats")]
-                    {
-                        stats.inc_bytes(zenoh_stats::Tx, n as u64);
-                        stats.inc_transport_message(zenoh_stats::Tx, 1);
-                    }
+                #[cfg(feature = "stats")]
+                {
+                    stats.inc_bytes(zenoh_stats::Tx, n as u64);
+                    stats.inc_transport_message(zenoh_stats::Tx, 1);
                 }
             }
         }
-        ZResult::Ok(())
-    };
-    if let Some(result) = cancellation_token.run_until_cancelled(task).await {
-        result?;
     }
 
     // Drain the transmission pipeline and write remaining bytes on the wire
     let mut batches = pipeline.drain();
+    let flush_by = flush_by.unwrap_or_else(|| Instant::now() + FLUSH_TIMEOUT);
     for (mut b, _) in batches.drain(..) {
-        tokio::time::timeout(
-            keep_alive_tracker.timeout(),
-            link.send_batch(&mut b, write_priority),
-        )
-        .await
-        .map_err(|_| {
-            zerror!(
-                "{link}: flush failed after {} ms",
-                keep_alive_tracker.timeout().as_millis()
-            )
-        })??;
+        let timeout = batch_timeout.min(flush_by.saturating_duration_since(Instant::now()));
+        tokio::time::timeout(timeout, link.send_batch(&mut b, write_priority))
+            .await
+            .map_err(|_| zerror!("{link}: flush failed after {} ms", timeout.as_millis()))??;
 
         #[cfg(feature = "stats")]
         {
